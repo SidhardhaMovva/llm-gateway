@@ -2,6 +2,80 @@
 
 LLM API proxy with semantic caching, cost control, and observability — unified proxy to OpenAI and Anthropic with Redis cache, per-tenant rate limiting, model fallback, and PostgreSQL audit/usage dashboard.
 
+## Design
+
+**Idea.** Apps should code against one OpenAI-compatible endpoint instead of
+one SDK per provider. The gateway sits in front of OpenAI and Anthropic and
+adds the four things every team ends up rebuilding around raw provider
+calls: cost control, safety checks, reliability, and a record of what was
+spent. The proxy itself stays thin — it routes, checks, and records; it
+never re-implements model behaviour.
+
+**Request pipeline.** Every chat request runs the same steps, in this order:
+
+1. **Rate limit** (Redis fixed window, per tenant, default 60 rpm). Cheap
+   and first, so an abusive tenant is stopped before any embedding or
+   provider call is paid for.
+2. **Prompt injection scan** (pattern list over the messages). Rejected
+   requests never reach a provider or the cache.
+3. **Tenant scoping.** Tool calls are stripped when the tenant is not
+   allowed them, and the tenant's system prompt override is merged in
+   front of the caller's system messages, so one tenant's instructions
+   can never leak into another tenant's request.
+4. **Semantic cache lookup** (non-streaming only). The prompt is embedded
+   with `text-embedding-3-small` and compared by cosine similarity
+   against stored prompts; a match at 0.95 or above returns the stored
+   response without calling a provider.
+5. **Provider call with fallback.** The model name picks the provider
+   (`claude-*` → Anthropic, everything else → OpenAI); Anthropic
+   responses are converted to OpenAI shape so clients see one format.
+   On a provider error the gateway retries once with a cheaper fallback
+   model from a fixed map (e.g. `gpt-4` → `gpt-3.5-turbo`).
+6. **Audit + cache write.** Token counts, latency, estimated cost, and
+   cache hits are written to PostgreSQL; successful responses are stored
+   in the cache.
+
+**Streaming.** `stream: true` returns OpenAI-style SSE chunks ending with
+`data: [DONE]`, for both providers — Anthropic stream events are
+converted to the same chunk format. Streams skip the cache (a cached
+answer is a complete response, and replaying it would misreport latency
+and cost). Fallback only happens before the first event: the gateway
+opens the provider stream and pulls its first event before sending any
+bytes, so a dead provider still fails cleanly with a 502; once bytes are
+flowing, the provider cannot be swapped mid-stream. Usage for the audit
+row comes from the provider when it reports it (OpenAI's final chunk
+with `stream_options: include_usage`, Anthropic's `message_start` /
+`message_delta` events); if a provider reports nothing, the row records
+zero tokens, the same convention as a cache hit.
+
+**Decisions and trade-offs.**
+
+- *Two stores on purpose.* PostgreSQL holds the audit log and daily
+  usage aggregates because the dashboard needs durable relational
+  queries; Redis holds the cache and rate-limit counters because they
+  are fast, ephemeral, and TTL-driven. A cache or Redis outage never
+  breaks the proxy: cache misses and embedding failures degrade to a
+  plain provider call.
+- *Similarity threshold 0.95, index capped at 500 entries.* The
+  threshold is deliberately high — a wrong cached answer costs more
+  than a provider call saves. The index is a linear scan, which is
+  fine at 500 entries; past that it needs a real vector index.
+- *Fixed-window rate limiting, not sliding window.* Simpler to explain
+  and to test; the known weakness is a burst straddling a window
+  boundary.
+- *Estimated, not exact, cost.* Prices are a hardcoded per-1K-token
+  table, so cost figures are approximate and go stale when providers
+  reprice. Good enough for a dashboard; not a billing source.
+- *Tenancy is a header, not auth.* `X-Tenant-ID` selects the tenant
+  config; there is no API-key authentication yet, so this is built for
+  trusted internal callers, not the open internet.
+
+**Limitations.** Tool definitions are accepted and scoped per tenant
+but not yet forwarded to providers, so tool calling does not work
+through the gateway today. The dashboard has no authentication. The
+injection scanner is a pattern list, not a classifier, and will miss
+novel phrasings.
+
 ## Structure
 
 ```
@@ -62,12 +136,13 @@ llm-gateway/
 
 Swagger UI: http://localhost:8000/docs
 
-Note: streaming is **not** supported yet — requests with `"stream": true`
-are rejected with `501` rather than silently mishandled.
+Note: `stream: true` returns server-sent events in OpenAI chunk format,
+ending with `data: [DONE]`. Streams are never served from the semantic
+cache.
 
 ## Tests
 
-74 pytest tests covering the semantic cache, fallback/provider routing,
+80 pytest tests covering the semantic cache, fallback/provider routing,
 the injection scanner, per-tenant rate limiting, and the full proxy flow.
 They run with **no external services**: Redis is replaced by an in-memory
 fake, and the database and provider APIs are mocked, so no API keys are
