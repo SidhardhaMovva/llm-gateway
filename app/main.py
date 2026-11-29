@@ -4,9 +4,9 @@ FastAPI app: proxy endpoint + dashboard routes.
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.proxy import proxy_chat
+from app.proxy import proxy_chat, open_chat_stream, stream_chat_response
 from app.observability.dashboard import router as dashboard_router
 from app.db import init_db, close_db
 from app.cache.redis_client import close_redis
@@ -38,7 +38,16 @@ async def health():
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, body: ChatRequest):
-    """OpenAI-compatible chat completion endpoint. Use X-Tenant-ID header for tenant."""
+    """OpenAI-compatible chat completion endpoint. Use X-Tenant-ID header for tenant.
+
+    With "stream": true the response is server-sent events in OpenAI chunk
+    format, ending with `data: [DONE]`; otherwise a single JSON object.
+    """
+    if body.stream:
+        session = await open_chat_stream(request, body.model_dump())
+        return StreamingResponse(
+            stream_chat_response(session), media_type="text/event-stream"
+        )
     return await proxy_chat(request, body.model_dump())
 
 

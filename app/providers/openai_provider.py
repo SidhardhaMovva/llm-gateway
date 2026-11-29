@@ -1,6 +1,7 @@
 """
 OpenAI API client: chat completion and streaming.
 """
+import inspect
 import os
 import time
 from typing import Any, AsyncIterator, Optional
@@ -61,8 +62,12 @@ async def chat_completion(
 
     start = time.perf_counter()
     if stream:
-        return client.chat.completions.create(**kwargs)
-    resp = await client.chat.completions.create(**kwargs)
+        # Ask for usage on the final chunk so streamed requests can still
+        # be audited with real token counts instead of zeroes.
+        kwargs["stream_options"] = {"include_usage": True}
+    resp = client.chat.completions.create(**kwargs)
+    if inspect.isawaitable(resp):
+        resp = await resp
     latency_ms = int((time.perf_counter() - start) * 1000)
     # Attach latency for audit
     setattr(resp, "_latency_ms", latency_ms)

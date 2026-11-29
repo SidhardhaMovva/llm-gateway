@@ -1,8 +1,10 @@
 """
 Core proxy logic: auth, rate limit, cache, route to provider, audit.
 """
+import json
 import time
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import Request, HTTPException
 
@@ -30,13 +32,16 @@ def _prompt_from_messages(messages: list[dict]) -> str:
     return "\n".join(parts)
 
 
-async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] | Any:
+async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    """Checks shared by the normal and streaming paths.
+
+    Returns the tenant config and the (possibly rewritten) request fields.
+    Raises 429 when the tenant is over its rate limit, 400 when the prompt
+    trips the injection scanner.
+    """
     tenant_id = _get_tenant_id(request)
     messages = body.get("messages", [])
     model = body.get("model", "gpt-4")
-    stream = body.get("stream", False)
-    if stream:
-        raise HTTPException(status_code=501, detail="Streaming not yet supported; use stream=false")
     temperature = body.get("temperature")
     max_tokens = body.get("max_tokens")
     tools = body.get("tools")
@@ -63,23 +68,45 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     system_override = (tenant_config or {}).get("system_prompt_override")
     messages = apply_system_prompt_isolation(messages, system_override)
 
-    prompt_text = _prompt_from_messages(messages)
+    return {
+        "tenant_id": tenant_id,
+        "tenant_config": tenant_config,
+        "messages": messages,
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "prompt_text": _prompt_from_messages(messages),
+    }
+
+
+async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] | Any:
+    stream = body.get("stream", False)
+    if stream:
+        raise HTTPException(status_code=501, detail="Streaming not yet supported; use stream=false")
+    ctx = await _preflight(request, body)
+    tenant_id = ctx["tenant_id"]
+    messages = ctx["messages"]
+    model = ctx["model"]
+    temperature = ctx["temperature"]
+    max_tokens = ctx["max_tokens"]
+    prompt_text = ctx["prompt_text"]
 
     # 4. Semantic cache lookup (non-stream only)
-    if not stream:
-        cached = await semantic_cache.get_cached_response(prompt_text)
-        if cached is not None:
-            await log_request(
-                tenant_id=tenant_id,
-                user_id=None,
-                provider="cache",
-                model=model,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                cache_hit=True,
-            )
-            return cached
+    cached = await semantic_cache.get_cached_response(prompt_text)
+    if cached is not None:
+        await log_request(
+            tenant_id=tenant_id,
+            user_id=None,
+            provider="cache",
+            model=model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            cache_hit=True,
+        )
+        return cached
 
     # 5. Route to provider with fallback
     provider = get_provider(model)
@@ -202,3 +229,192 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
             return resp_dict
 
     return resp
+
+
+# ---------------------------------------------------------------------------
+# Streaming
+# ---------------------------------------------------------------------------
+
+_EMPTY = object()
+
+
+@dataclass
+class StreamSession:
+    """An opened provider stream, ready to be consumed as SSE.
+
+    The first event has already been pulled inside open_chat_stream, so a
+    failure to reach the provider (or its fallback) surfaces as a normal
+    HTTP error before any bytes are streamed to the client.
+    """
+
+    tenant_id: str
+    provider: str
+    used_model: str
+    prompt_text: str
+    iterator: AsyncIterator[Any]
+    usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
+
+
+async def _call_provider_stream(
+    provider: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+) -> AsyncIterator[Any]:
+    if provider == "openai":
+        return await openai_provider.chat_completion(
+            model=model,
+            messages=messages,
+            stream=True,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=60.0,
+        )
+    return await anthropic_provider.chat_completion(
+        model=model,
+        messages=messages,
+        stream=True,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=60.0,
+    )
+
+
+async def _chain_first(first: Any, iterator: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    yield first
+    async for item in iterator:
+        yield item
+
+
+async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSession:
+    """Run the pre-flight checks and open the provider stream.
+
+    Streams are never served from the semantic cache: a cached answer is a
+    complete response, and replaying it chunk by chunk would misreport
+    latency and cost. Fallback only happens before the first event arrives;
+    once bytes are flowing to the client the provider cannot be swapped.
+    """
+    ctx = await _preflight(request, body)
+    model = ctx["model"]
+    provider = get_provider(model)
+    used_model = model
+    error_msg = None
+
+    try:
+        iterator = await _call_provider_stream(
+            provider, model, ctx["messages"], ctx["temperature"], ctx["max_tokens"]
+        )
+        first = await iterator.__anext__()
+    except StopAsyncIteration:
+        # Provider opened a stream but sent nothing; treat as an empty
+        # successful stream rather than an error.
+        first = _EMPTY
+    except Exception as e:
+        error_msg = str(e)
+        fallback_model = get_fallback_model(provider, model)
+        if not fallback_model:
+            raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
+        used_model = fallback_model
+        provider = get_provider(fallback_model)
+        try:
+            iterator = await _call_provider_stream(
+                provider, fallback_model, ctx["messages"], ctx["temperature"], ctx["max_tokens"]
+            )
+            first = await iterator.__anext__()
+        except StopAsyncIteration:
+            first = _EMPTY
+        except Exception as e2:
+            raise HTTPException(status_code=502, detail=f"Provider error: {e2}")
+
+    if first is not _EMPTY:
+        iterator = _chain_first(first, iterator)
+
+    return StreamSession(
+        tenant_id=ctx["tenant_id"],
+        provider=provider,
+        used_model=used_model,
+        prompt_text=ctx["prompt_text"],
+        iterator=iterator,
+    )
+
+
+def _openai_chunk_to_dict(chunk: Any) -> tuple[dict[str, Any], dict[str, int]]:
+    """Normalize an OpenAI stream chunk to a plain dict plus usage delta."""
+    if hasattr(chunk, "model_dump"):
+        data = chunk.model_dump()
+    elif isinstance(chunk, dict):
+        data = chunk
+    else:
+        data = {"choices": []}
+    usage_delta: dict[str, int] = {}
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if isinstance(usage, dict):
+        if usage.get("prompt_tokens") is not None:
+            usage_delta["prompt_tokens"] = usage["prompt_tokens"]
+        if usage.get("completion_tokens") is not None:
+            usage_delta["completion_tokens"] = usage["completion_tokens"]
+    return data, usage_delta
+
+
+async def stream_chat_response(session: StreamSession) -> AsyncIterator[str]:
+    """Yield SSE lines for an opened stream, then audit-log the request.
+
+    Usage comes from the provider when it reports it (OpenAI's final chunk
+    with stream_options include_usage, Anthropic's message_start /
+    message_delta events); when a provider reports nothing, the audit row
+    records zero tokens, the same convention as a cache hit.
+    """
+    start = time.perf_counter()
+    error_msg = None
+    try:
+        async for raw in session.iterator:
+            if session.provider == "anthropic":
+                chunk, delta = anthropic_provider.anthropic_stream_event_to_openai_chunk(
+                    raw, session.used_model
+                )
+            else:
+                chunk, delta = _openai_chunk_to_dict(raw)
+            session.usage.update(delta)
+            if chunk is not None:
+                yield f"data: {json.dumps(chunk)}\n\n"
+    except Exception as e:
+        error_msg = str(e)
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "error": {
+                        "message": f"Provider stream ended early: {error_msg}",
+                        "type": "provider_error",
+                    }
+                }
+            )
+            + "\n\n"
+        )
+    finally:
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        prompt_tokens = session.usage.get("prompt_tokens", 0)
+        completion_tokens = session.usage.get("completion_tokens", 0)
+        if session.provider == "anthropic":
+            cost = anthropic_provider.estimate_cost_anthropic(
+                session.used_model, prompt_tokens, completion_tokens
+            )
+        else:
+            cost = openai_provider.estimate_cost_openai(
+                session.used_model, prompt_tokens, completion_tokens
+            )
+        await log_request(
+            tenant_id=session.tenant_id,
+            user_id=None,
+            provider=session.provider,
+            model=session.used_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            latency_ms=latency_ms,
+            cost_usd=cost,
+            cache_hit=False,
+            error_message=error_msg,
+        )
+    yield "data: [DONE]\n\n"
