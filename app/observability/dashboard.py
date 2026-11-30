@@ -81,9 +81,22 @@ async def get_latency(
                 FROM audit_log
                 WHERE tenant_id = $1 AND latency_ms IS NOT NULL
                 GROUP BY provider, model
-                LIMIT $3
+                LIMIT $2
                 """,
                 tenant_id,
+                limit,
+            )
+        elif provider:
+            rows = await conn.fetch(
+                """
+                SELECT provider, model, AVG(latency_ms) as avg_latency_ms,
+                       COUNT(*) as request_count
+                FROM audit_log
+                WHERE provider = $1 AND latency_ms IS NOT NULL
+                GROUP BY provider, model
+                LIMIT $2
+                """,
+                provider,
                 limit,
             )
         else:
@@ -149,7 +162,20 @@ async def get_errors(
     """Error rates by provider (from audit_log where error_message IS NOT NULL)."""
     pool = await init_db()
     async with pool.acquire() as conn:
-        if tenant_id:
+        if tenant_id and provider:
+            rows = await conn.fetch(
+                """
+                SELECT provider, model, COUNT(*) as error_count
+                FROM audit_log
+                WHERE tenant_id = $1 AND provider = $2 AND error_message IS NOT NULL
+                GROUP BY provider, model
+                LIMIT $3
+                """,
+                tenant_id,
+                provider,
+                limit,
+            )
+        elif tenant_id:
             rows = await conn.fetch(
                 """
                 SELECT provider, model, COUNT(*) as error_count
@@ -159,6 +185,18 @@ async def get_errors(
                 LIMIT $2
                 """,
                 tenant_id,
+                limit,
+            )
+        elif provider:
+            rows = await conn.fetch(
+                """
+                SELECT provider, model, COUNT(*) as error_count
+                FROM audit_log
+                WHERE provider = $1 AND error_message IS NOT NULL
+                GROUP BY provider, model
+                LIMIT $2
+                """,
+                provider,
                 limit,
             )
         else:

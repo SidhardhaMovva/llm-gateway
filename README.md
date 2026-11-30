@@ -106,10 +106,14 @@ llm-gateway/
 ├── tests/
 │   ├── conftest.py            # in-memory fake Redis + fixtures
 │   ├── test_cache.py          # semantic cache + cosine similarity + Redis helpers
+│   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
 │   ├── test_injection_scanner.py
+│   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
-│   └── test_rate_limiter.py
+│   ├── test_rate_limiter.py
+│   ├── test_streaming.py      # SSE streaming + fallback before first chunk
+│   └── test_tenant_scoping.py # tool permissions + system prompt isolation
 ├── .env.example
 ├── Dockerfile
 ├── docker-compose.yml
@@ -142,9 +146,10 @@ cache.
 
 ## Tests
 
-80 pytest tests covering the semantic cache, fallback/provider routing,
-the injection scanner, per-tenant rate limiting, and the full proxy flow.
-They run with **no external services**: Redis is replaced by an in-memory
+134 pytest tests covering the semantic cache, fallback/provider routing,
+the injection scanner, per-tenant rate limiting, the full proxy flow,
+provider response conversion, tenant scoping, and the dashboard
+endpoints. They run with **no external services**: Redis is replaced by an in-memory
 fake, and the database and provider APIs are mocked, so no API keys are
 needed.
 
