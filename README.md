@@ -35,16 +35,34 @@ never re-implements model behaviour.
    cache hits are written to PostgreSQL; successful responses are stored
    in the cache.
 
+**Tool calling.** `tools` and `tool_choice` are forwarded to the
+provider in OpenAI format. For Anthropic they are converted:
+function tools become `{name, description, input_schema}`, and
+`tool_choice` maps `auto`/`none`/`required`/a named function to
+Anthropic's `auto`/`none`/`any`/named-tool form. Anthropic `tool_use`
+blocks come back as OpenAI `tool_calls` with `finish_reason:
+"tool_calls"`, and multi-turn tool conversations work both ways:
+assistant messages carrying `tool_calls` and `tool`-role messages are
+converted to Anthropic `tool_use`/`tool_result` blocks, with
+consecutive tool results merged into one user message because
+Anthropic requires strictly alternating turns. Tool requests skip the
+semantic cache — a stored plain-text answer would be wrong for a
+request that asked the model to call a tool — and a response that
+contains tool calls is never written to the cache.
+
 **Streaming.** `stream: true` returns OpenAI-style SSE chunks ending with
 `data: [DONE]`, for both providers — Anthropic stream events are
-converted to the same chunk format. Streams skip the cache (a cached
-answer is a complete response, and replaying it would misreport latency
-and cost). Fallback only happens before the first event: the gateway
-opens the provider stream and pulls its first event before sending any
-bytes, so a dead provider still fails cleanly with a 502; once bytes are
-flowing, the provider cannot be swapped mid-stream. Usage for the audit
-row comes from the provider when it reports it (OpenAI's final chunk
-with `stream_options: include_usage`, Anthropic's `message_start` /
+converted to the same chunk format, including `tool_use` blocks, which
+stream as `tool_calls` deltas (`content_block_start` opens one with its
+id and name, `input_json_delta` events append fragments of the
+arguments JSON). Streams skip the cache (a cached answer is a complete
+response, and replaying it would misreport latency and cost). Fallback
+only happens before the first event: the gateway opens the provider
+stream and pulls its first event before sending any bytes, so a dead
+provider still fails cleanly with a 502; once bytes are flowing, the
+provider cannot be swapped mid-stream. Usage for the audit row comes
+from the provider when it reports it (OpenAI's final chunk with
+`stream_options: include_usage`, Anthropic's `message_start` /
 `message_delta` events); if a provider reports nothing, the row records
 zero tokens, the same convention as a cache hit.
 
@@ -70,11 +88,9 @@ zero tokens, the same convention as a cache hit.
   config; there is no API-key authentication yet, so this is built for
   trusted internal callers, not the open internet.
 
-**Limitations.** Tool definitions are accepted and scoped per tenant
-but not yet forwarded to providers, so tool calling does not work
-through the gateway today. The dashboard has no authentication. The
-injection scanner is a pattern list, not a classifier, and will miss
-novel phrasings.
+**Limitations.** The dashboard has no authentication. The injection
+scanner is a pattern list, not a classifier, and will miss novel
+phrasings.
 
 ## Structure
 
@@ -113,7 +129,8 @@ llm-gateway/
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
 │   ├── test_rate_limiter.py
 │   ├── test_streaming.py      # SSE streaming + fallback before first chunk
-│   └── test_tenant_scoping.py # tool permissions + system prompt isolation
+│   ├── test_tenant_scoping.py # tool permissions + system prompt isolation
+│   └── test_tools.py          # tool calling: conversion, forwarding, cache rules, streaming tool_use
 ├── .env.example
 ├── Dockerfile
 ├── docker-compose.yml
@@ -146,9 +163,10 @@ cache.
 
 ## Tests
 
-134 pytest tests covering the semantic cache, fallback/provider routing,
+150 pytest tests covering the semantic cache, fallback/provider routing,
 the injection scanner, per-tenant rate limiting, the full proxy flow,
-provider response conversion, tenant scoping, and the dashboard
+provider response conversion, tenant scoping, tool calling (including
+Anthropic conversion and streamed tool_use), and the dashboard
 endpoints. They run with **no external services**: Redis is replaced by an in-memory
 fake, and the database and provider APIs are mocked, so no API keys are
 needed.
