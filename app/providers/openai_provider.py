@@ -47,6 +47,8 @@ async def chat_completion(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     timeout: float = 60.0,
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
 ) -> dict[str, Any] | AsyncIterator[Any]:
     client = get_client()
     kwargs: dict[str, Any] = {
@@ -59,6 +61,10 @@ async def chat_completion(
         kwargs["temperature"] = temperature
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if tools is not None:
+        kwargs["tools"] = tools
+    if tool_choice is not None:
+        kwargs["tool_choice"] = tool_choice
 
     start = time.perf_counter()
     if stream:

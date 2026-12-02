@@ -3,6 +3,7 @@ Anthropic API client: chat completion and streaming.
 Maps to OpenAI-style messages where possible.
 """
 import inspect
+import json
 import os
 import time
 from typing import Any, AsyncIterator, Optional
@@ -39,6 +40,72 @@ def estimate_cost_anthropic(model: str, prompt_tokens: int, completion_tokens: i
     return (prompt_tokens / 1000 * in_cost) + (completion_tokens / 1000 * out_cost)
 
 
+def openai_tools_to_anthropic(
+    tools: Optional[list[dict[str, Any]]],
+) -> Optional[list[dict[str, Any]]]:
+    """Convert OpenAI function tools to Anthropic's tool format.
+
+    OpenAI: {"type": "function", "function": {name, description, parameters}}
+    Anthropic: {name, description, input_schema}. Non-function tools are
+    dropped; Anthropic only supports function tools.
+    """
+    if not tools:
+        return None
+    converted = []
+    for tool in tools:
+        if tool.get("type") != "function":
+            continue
+        fn = tool.get("function") or {}
+        converted.append(
+            {
+                "name": fn.get("name", ""),
+                "description": fn.get("description", ""),
+                "input_schema": fn.get("parameters") or {"type": "object"},
+            }
+        )
+    return converted or None
+
+
+def openai_tool_choice_to_anthropic(
+    tool_choice: Optional[Any],
+) -> Optional[dict[str, Any]]:
+    """Convert an OpenAI tool_choice to Anthropic's format."""
+    if tool_choice is None:
+        return None
+    if isinstance(tool_choice, str):
+        return {
+            "auto": {"type": "auto"},
+            "none": {"type": "none"},
+            "required": {"type": "any"},
+        }.get(tool_choice, {"type": "auto"})
+    if isinstance(tool_choice, dict):
+        if tool_choice.get("type") == "function":
+            name = (tool_choice.get("function") or {}).get("name")
+            return {"type": "tool", "name": name} if name else {"type": "any"}
+        if tool_choice.get("type") in ("auto", "none", "any"):
+            return {"type": tool_choice["type"]}
+    return {"type": "auto"}
+
+
+def _append_anthropic_message(
+    messages: list[dict[str, Any]], role: str, content: Any
+) -> None:
+    """Append a message, merging with the previous one when roles match.
+
+    Anthropic requires strictly alternating user/assistant turns, but an
+    OpenAI tool conversation can carry several consecutive tool-result
+    messages (one per parallel call). Merging keeps those as one user
+    message with several tool_result blocks.
+    """
+    if messages and messages[-1]["role"] == role:
+        prev = messages[-1]["content"]
+        prev_blocks = prev if isinstance(prev, list) else [{"type": "text", "text": prev}]
+        new_blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        messages[-1]["content"] = prev_blocks + new_blocks
+        return
+    messages.append({"role": role, "content": content})
+
+
 def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     system = ""
     anthropic_messages = []
@@ -49,8 +116,41 @@ def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[di
             # Keep every system message; previously each one overwrote the
             # last, silently dropping earlier system instructions.
             system = f"{system}\n\n{content}" if system else content
+        elif role == "tool":
+            # A tool result becomes a tool_result block in a user message.
+            _append_anthropic_message(
+                anthropic_messages,
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": m.get("tool_call_id", ""),
+                        "content": content,
+                    }
+                ],
+            )
+        elif role == "assistant" and m.get("tool_calls"):
+            # Assistant tool calls become tool_use content blocks.
+            blocks: list[dict[str, Any]] = []
+            if content:
+                blocks.append({"type": "text", "text": content})
+            for call in m["tool_calls"]:
+                fn = call.get("function") or {}
+                try:
+                    arguments = json.loads(fn.get("arguments") or "{}")
+                except (ValueError, TypeError):
+                    arguments = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.get("id", ""),
+                        "name": fn.get("name", ""),
+                        "input": arguments,
+                    }
+                )
+            _append_anthropic_message(anthropic_messages, "assistant", blocks)
         else:
-            anthropic_messages.append({"role": role, "content": content})
+            _append_anthropic_message(anthropic_messages, role, content)
     return system, anthropic_messages
 
 
@@ -61,6 +161,8 @@ async def chat_completion(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     timeout: float = 60.0,
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
 ) -> Any:
     client = get_client()
     system, anthropic_messages = _messages_to_anthropic(messages)
@@ -74,6 +176,12 @@ async def chat_completion(
     }
     if temperature is not None:
         kwargs["temperature"] = temperature
+    anthropic_tools = openai_tools_to_anthropic(tools)
+    if anthropic_tools is not None:
+        kwargs["tools"] = anthropic_tools
+    anthropic_choice = openai_tool_choice_to_anthropic(tool_choice)
+    if anthropic_choice is not None:
+        kwargs["tool_choice"] = anthropic_choice
 
     start = time.perf_counter()
     resp = client.messages.create(**kwargs)
@@ -92,7 +200,7 @@ def _event_field(event: Any, name: str, default: Any = None) -> Any:
 
 
 def anthropic_stream_event_to_openai_chunk(
-    event: Any, model: str
+    event: Any, model: str, state: Optional[dict[str, Any]] = None
 ) -> tuple[Optional[dict[str, Any]], dict[str, int]]:
     """Convert one Anthropic stream event to an OpenAI-style chunk.
 
@@ -100,9 +208,33 @@ def anthropic_stream_event_to_openai_chunk(
     text (message_start, message_stop, pings); usage_delta carries whatever
     token counts the event reported, so the caller can accumulate them for
     the audit log.
+
+    Tool calls stream as OpenAI tool_calls deltas: a tool_use
+    content_block_start opens one with its id and name, and each
+    input_json_delta appends a fragment of the arguments JSON. `state`
+    tracks the content-block index to tool-call index mapping across
+    events of one stream; callers keep one dict per stream.
     """
     event_type = _event_field(event, "type")
     usage_delta: dict[str, int] = {}
+    if state is None:
+        state = {}
+    tool_indexes = state.setdefault("tool_indexes", {})
+
+    def _chunk(delta: dict[str, Any], finish_reason: Optional[str] = None) -> dict[str, Any]:
+        return {
+            "id": "",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
 
     if event_type == "message_start":
         message = _event_field(event, "message") or {}
@@ -112,24 +244,54 @@ def anthropic_stream_event_to_openai_chunk(
             usage_delta["prompt_tokens"] = prompt_tokens
         return None, usage_delta
 
+    if event_type == "content_block_start":
+        block = _event_field(event, "content_block") or {}
+        if _event_field(block, "type") != "tool_use":
+            return None, usage_delta
+        block_index = _event_field(event, "index", 0)
+        tool_index = len(tool_indexes)
+        tool_indexes[block_index] = tool_index
+        return _chunk(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "index": tool_index,
+                        "id": _event_field(block, "id") or "",
+                        "type": "function",
+                        "function": {
+                            "name": _event_field(block, "name") or "",
+                            "arguments": "",
+                        },
+                    }
+                ],
+            }
+        ), usage_delta
+
     if event_type == "content_block_delta":
         delta = _event_field(event, "delta") or {}
-        if _event_field(delta, "type") != "text_delta":
-            return None, usage_delta
-        text = _event_field(delta, "text") or ""
-        return {
-            "id": "",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": model,
-            "choices": [
+        delta_type = _event_field(delta, "type")
+        if delta_type == "text_delta":
+            text = _event_field(delta, "text") or ""
+            return _chunk({"role": "assistant", "content": text}), usage_delta
+        if delta_type == "input_json_delta":
+            block_index = _event_field(event, "index", 0)
+            tool_index = tool_indexes.get(block_index)
+            if tool_index is None:
+                return None, usage_delta
+            return _chunk(
                 {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": text},
-                    "finish_reason": None,
+                    "tool_calls": [
+                        {
+                            "index": tool_index,
+                            "function": {
+                                "arguments": _event_field(delta, "partial_json") or ""
+                            },
+                        }
+                    ]
                 }
-            ],
-        }, usage_delta
+            ), usage_delta
+        return None, usage_delta
 
     if event_type == "message_delta":
         delta = _event_field(event, "delta") or {}
@@ -138,23 +300,15 @@ def anthropic_stream_event_to_openai_chunk(
         if completion_tokens is not None:
             usage_delta["completion_tokens"] = completion_tokens
         stop_reason = _event_field(delta, "stop_reason")
-        finish_reason = "stop" if stop_reason in ("end_turn", "stop_sequence") else stop_reason
-        return {
-            "id": "",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason,
-                }
-            ],
-        }, usage_delta
+        finish_reason = {
+            "end_turn": "stop",
+            "stop_sequence": "stop",
+            "tool_use": "tool_calls",
+        }.get(stop_reason, stop_reason)
+        return _chunk({}, finish_reason), usage_delta
 
-    # content_block_start, content_block_stop, message_stop, ping, and
-    # anything unrecognised carry no text for the client.
+    # content_block_stop, message_stop, ping, and anything unrecognised
+    # carry no text for the client.
     return None, usage_delta
 
 
@@ -164,14 +318,35 @@ def anthropic_response_to_openai_style(resp: Any) -> dict[str, Any]:
     prompt_tokens = getattr(usage, "input_tokens", 0) if usage else 0
     completion_tokens = getattr(usage, "output_tokens", 0) if usage else 0
     content = ""
+    tool_calls = []
     for b in getattr(resp, "content", []):
         if getattr(b, "type", None) == "text":
             content += getattr(b, "text", "")
+        elif getattr(b, "type", None) == "tool_use":
+            # A tool_use block without an id or a name cannot be answered
+            # by a tool result, so it carries nothing usable; skip it.
+            if not getattr(b, "id", "") and not getattr(b, "name", ""):
+                continue
+            tool_calls.append(
+                {
+                    "id": getattr(b, "id", ""),
+                    "type": "function",
+                    "function": {
+                        "name": getattr(b, "name", ""),
+                        "arguments": json.dumps(getattr(b, "input", {}) or {}),
+                    },
+                }
+            )
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    stop_reason = getattr(resp, "stop_reason", None)
+    finish_reason = "tool_calls" if stop_reason == "tool_use" else "stop"
     return {
         "id": getattr(resp, "id", ""),
         "object": "chat.completion",
         "created": 0,
         "model": getattr(resp, "model", ""),
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens},
     }

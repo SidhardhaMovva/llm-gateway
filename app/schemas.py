@@ -7,9 +7,14 @@ from pydantic import BaseModel, Field
 
 
 class ChatMessage(BaseModel):
-    role: str  # system, user, assistant
+    role: str  # system, user, assistant, tool
     content: Optional[str] = None
     name: Optional[str] = None
+    # Present on assistant messages that requested tool calls, and on tool
+    # messages carrying a result. Without these fields a multi-turn tool
+    # conversation would lose the call/result linkage at the API boundary.
+    tool_calls: Optional[list[dict[str, Any]]] = None
+    tool_call_id: Optional[str] = None
 
 
 class ChatRequest(BaseModel):

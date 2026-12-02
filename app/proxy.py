@@ -81,6 +81,46 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _call_chat_provider(
+    provider: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    stream: bool,
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
+) -> Any:
+    """Call one provider's chat completion (non-streaming or streaming)."""
+    if provider == "openai":
+        return await openai_provider.chat_completion(
+            model=model,
+            messages=messages,
+            stream=stream,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=60.0,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+    return await anthropic_provider.chat_completion(
+        model=model,
+        messages=messages,
+        stream=stream,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=60.0,
+        tools=tools,
+        tool_choice=tool_choice,
+    )
+
+
+def _response_has_tool_calls(resp_dict: dict[str, Any]) -> bool:
+    choices = resp_dict.get("choices") or []
+    message = (choices[0].get("message") or {}) if choices else {}
+    return bool(message.get("tool_calls"))
+
+
 async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] | Any:
     stream = body.get("stream", False)
     if stream:
@@ -91,10 +131,17 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     model = ctx["model"]
     temperature = ctx["temperature"]
     max_tokens = ctx["max_tokens"]
+    tools = ctx["tools"]
+    tool_choice = ctx["tool_choice"]
     prompt_text = ctx["prompt_text"]
 
-    # 4. Semantic cache lookup (non-stream only)
-    cached = await semantic_cache.get_cached_response(prompt_text)
+    # 4. Semantic cache lookup (non-stream only). Tool requests skip the
+    # cache: a stored plain-text answer would be wrong for a request that
+    # asked the model to call a tool, and a tool-call response is not a
+    # reusable answer for the next caller.
+    cached = None
+    if not tools:
+        cached = await semantic_cache.get_cached_response(prompt_text)
     if cached is not None:
         await log_request(
             tenant_id=tenant_id,
@@ -117,24 +164,9 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     resp = None
 
     try:
-        if provider == "openai":
-            resp = await openai_provider.chat_completion(
-                model=model,
-                messages=messages,
-                stream=stream,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=60.0,
-            )
-        else:
-            resp = await anthropic_provider.chat_completion(
-                model=model,
-                messages=messages,
-                stream=stream,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=60.0,
-            )
+        resp = await _call_chat_provider(
+            provider, model, messages, stream, temperature, max_tokens, tools, tool_choice
+        )
     except Exception as e:
         error_msg = str(e)
         fallback_model = get_fallback_model(provider, model)
@@ -142,24 +174,16 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
             used_model = fallback_model
             provider = get_provider(fallback_model)
             try:
-                if provider == "openai":
-                    resp = await openai_provider.chat_completion(
-                        model=fallback_model,
-                        messages=messages,
-                        stream=stream,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        timeout=60.0,
-                    )
-                else:
-                    resp = await anthropic_provider.chat_completion(
-                        model=fallback_model,
-                        messages=messages,
-                        stream=stream,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        timeout=60.0,
-                    )
+                resp = await _call_chat_provider(
+                    provider,
+                    fallback_model,
+                    messages,
+                    stream,
+                    temperature,
+                    max_tokens,
+                    tools,
+                    tool_choice,
+                )
                 error_msg = None
                 provider_name = provider
             except Exception as e2:
@@ -195,7 +219,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 cache_hit=False,
                 error_message=error_msg,
             )
-            if prompt_text:
+            if prompt_text and not tools and not _response_has_tool_calls(openai_style):
                 await semantic_cache.set_cached_response(prompt_text, openai_style)
             return openai_style
     else:
@@ -224,7 +248,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 resp_dict = resp.dict()
             else:
                 resp_dict = {"id": getattr(resp, "id", ""), "object": "chat.completion", "choices": getattr(resp, "choices", []), "usage": getattr(resp, "usage", None)}
-            if isinstance(resp_dict, dict) and prompt_text:
+            if isinstance(resp_dict, dict) and prompt_text and not tools and not _response_has_tool_calls(resp_dict):
                 await semantic_cache.set_cached_response(prompt_text, resp_dict)
             return resp_dict
 
@@ -253,6 +277,9 @@ class StreamSession:
     prompt_text: str
     iterator: AsyncIterator[Any]
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
+    # Per-stream state for the Anthropic event converter, e.g. the
+    # content-block index to tool-call index mapping for tool_use blocks.
+    tool_state: dict[str, Any] = field(default_factory=dict)
 
 
 async def _call_provider_stream(
@@ -261,6 +288,8 @@ async def _call_provider_stream(
     messages: list[dict[str, Any]],
     temperature: Optional[float],
     max_tokens: Optional[int],
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
 ) -> AsyncIterator[Any]:
     if provider == "openai":
         return await openai_provider.chat_completion(
@@ -270,6 +299,8 @@ async def _call_provider_stream(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=60.0,
+            tools=tools,
+            tool_choice=tool_choice,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -278,6 +309,8 @@ async def _call_provider_stream(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=60.0,
+        tools=tools,
+        tool_choice=tool_choice,
     )
 
 
@@ -303,7 +336,13 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
 
     try:
         iterator = await _call_provider_stream(
-            provider, model, ctx["messages"], ctx["temperature"], ctx["max_tokens"]
+            provider,
+            model,
+            ctx["messages"],
+            ctx["temperature"],
+            ctx["max_tokens"],
+            ctx["tools"],
+            ctx["tool_choice"],
         )
         first = await iterator.__anext__()
     except StopAsyncIteration:
@@ -319,7 +358,13 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
         provider = get_provider(fallback_model)
         try:
             iterator = await _call_provider_stream(
-                provider, fallback_model, ctx["messages"], ctx["temperature"], ctx["max_tokens"]
+                provider,
+                fallback_model,
+                ctx["messages"],
+                ctx["temperature"],
+                ctx["max_tokens"],
+                ctx["tools"],
+                ctx["tool_choice"],
             )
             first = await iterator.__anext__()
         except StopAsyncIteration:
@@ -371,7 +416,7 @@ async def stream_chat_response(session: StreamSession) -> AsyncIterator[str]:
         async for raw in session.iterator:
             if session.provider == "anthropic":
                 chunk, delta = anthropic_provider.anthropic_stream_event_to_openai_chunk(
-                    raw, session.used_model
+                    raw, session.used_model, session.tool_state
                 )
             else:
                 chunk, delta = _openai_chunk_to_dict(raw)
