@@ -37,16 +37,23 @@ CREATE TABLE IF NOT EXISTS usage_aggregates (
 
 CREATE INDEX IF NOT EXISTS idx_usage_tenant_date ON usage_aggregates(tenant_id, date);
 
--- Tenant config: rate limits, allowed models, tool permissions
+-- Tenant config: rate limits, allowed models, tool permissions, API key
 CREATE TABLE IF NOT EXISTS tenant_config (
     tenant_id VARCHAR(255) PRIMARY KEY,
     rate_limit_rpm INT DEFAULT 60,
     allowed_models TEXT[] DEFAULT ARRAY['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo', 'claude-3-opus', 'claude-3-sonnet'],
     allow_tool_calls BOOLEAN DEFAULT TRUE,
     system_prompt_override TEXT,
+    -- SHA-256 hex digest of the tenant's API key, or NULL when the tenant
+    -- has no key and is still identified by the X-Tenant-ID header alone.
+    -- Generate a digest with: python -m app.security.api_keys <key>
+    api_key_hash TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- For databases created before the api_key_hash column existed.
+ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS api_key_hash TEXT;
 
 -- Seed a default tenant for testing
 INSERT INTO tenant_config (tenant_id, rate_limit_rpm)

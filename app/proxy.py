@@ -11,16 +11,12 @@ from fastapi import Request, HTTPException
 from app.cache import semantic_cache
 from app.rate_limiter import check_rate_limit
 from app.fallback import get_fallback_model, get_provider
+from app.security.api_keys import authenticate_request
 from app.security.injection_scanner import scan_messages
 from app.security.permissions import scope_tools_for_tenant
 from app.security.prompt_isolation import apply_system_prompt_isolation
 from app.observability.audit_logger import log_request
-from app import db
 from app.providers import openai_provider, anthropic_provider
-
-
-def _get_tenant_id(request: Request) -> str:
-    return request.headers.get("X-Tenant-ID", "default")
 
 
 def _prompt_from_messages(messages: list[dict]) -> str:
@@ -36,10 +32,17 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     """Checks shared by the normal and streaming paths.
 
     Returns the tenant config and the (possibly rewritten) request fields.
-    Raises 429 when the tenant is over its rate limit, 400 when the prompt
-    trips the injection scanner.
+    Raises 401 when the caller cannot prove which tenant it is, 429 when
+    the tenant is over its rate limit, 400 when the prompt trips the
+    injection scanner.
     """
-    tenant_id = _get_tenant_id(request)
+    # 0. Authenticate: a bearer API key identifies the tenant; a tenant
+    # with a key configured cannot be called on the header alone. This
+    # runs first so an unauthenticated caller never consumes rate-limit
+    # budget or reaches a provider.
+    auth = await authenticate_request(request)
+    tenant_id = auth.tenant_id
+    tenant_config = auth.config
     messages = body.get("messages", [])
     model = body.get("model", "gpt-4")
     temperature = body.get("temperature")
@@ -48,7 +51,6 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     tool_choice = body.get("tool_choice")
 
     # 1. Rate limit
-    tenant_config = await db.get_tenant_config(tenant_id)
     limit_rpm = (tenant_config or {}).get("rate_limit_rpm", 60)
     allowed, count = await check_rate_limit(tenant_id, limit_rpm)
     if not allowed:

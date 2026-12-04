@@ -85,10 +85,25 @@ async def get_tenant_config(tenant_id: str) -> Optional[dict]:
     pool = await init_db()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override FROM tenant_config WHERE tenant_id = $1",
+            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override, api_key_hash FROM tenant_config WHERE tenant_id = $1",
             tenant_id,
         )
         return dict(row) if row else None
+
+
+async def get_tenant_id_by_api_key_hash(api_key_hash: str) -> Optional[str]:
+    """Look up the tenant that owns an API key, by its SHA-256 hash.
+
+    Keys are stored hashed, so the lookup is on the digest, never on a
+    plaintext key. Returns None when no tenant holds that key.
+    """
+    pool = await init_db()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT tenant_id FROM tenant_config WHERE api_key_hash = $1",
+            api_key_hash,
+        )
+        return row["tenant_id"] if row else None
 
 
 async def upsert_usage(

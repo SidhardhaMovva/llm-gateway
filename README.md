@@ -13,8 +13,17 @@ never re-implements model behaviour.
 
 **Request pipeline.** Every chat request runs the same steps, in this order:
 
+0. **Authenticate** (per-tenant API key). A caller sends
+   `Authorization: Bearer <key>`; the key identifies the tenant, so a
+   valid key is enough on its own, and an `X-Tenant-ID` header sent
+   alongside must name the same tenant. A tenant with no key configured
+   still works on the header alone, but once a key is set for a tenant
+   the header alone is no longer enough for that tenant. Keys are
+   stored only as SHA-256 hashes. Authentication runs first so an
+   unauthenticated caller never consumes rate-limit budget or reaches
+   a provider.
 1. **Rate limit** (Redis fixed window, per tenant, default 60 rpm). Cheap
-   and first, so an abusive tenant is stopped before any embedding or
+   and early, so an abusive tenant is stopped before any embedding or
    provider call is paid for.
 2. **Prompt injection scan** (pattern list over the messages). Rejected
    requests never reach a provider or the cache.
@@ -84,9 +93,16 @@ zero tokens, the same convention as a cache hit.
 - *Estimated, not exact, cost.* Prices are a hardcoded per-1K-token
   table, so cost figures are approximate and go stale when providers
   reprice. Good enough for a dashboard; not a billing source.
-- *Tenancy is a header, not auth.* `X-Tenant-ID` selects the tenant
-  config; there is no API-key authentication yet, so this is built for
-  trusted internal callers, not the open internet.
+- *Keys authenticate the tenant; the header only scopes it.* A bearer
+  API key proves which tenant is calling, and a tenant with a key set
+  cannot be called on the `X-Tenant-ID` header alone. Keys are stored
+  as SHA-256 hashes, never plaintext, and the hash is what the
+  database looks up — the gateway never sees a stored key in the clear.
+- *One key per tenant, enforced once set.* A tenant with no key still
+  works on the header alone, so local development needs no setup; but
+  that also means a keyless tenant is only as safe as the secrecy of
+  its tenant id. Keys are single per tenant with no rotation or expiry
+  built in — rotate by issuing a new key and updating the stored hash.
 
 **Limitations.** The dashboard has no authentication. The injection
 scanner is a pattern list, not a classifier, and will miss novel
@@ -106,6 +122,7 @@ llm-gateway/
 │   │   ├── semantic_cache.py
 │   │   └── redis_client.py
 │   ├── security/
+│   │   ├── api_keys.py          # per-tenant API-key authentication
 │   │   ├── injection_scanner.py
 │   │   ├── permissions.py
 │   │   └── prompt_isolation.py
@@ -121,6 +138,7 @@ llm-gateway/
 │   └── init.sql
 ├── tests/
 │   ├── conftest.py            # in-memory fake Redis + fixtures
+│   ├── test_api_keys.py       # API-key auth: hashing, bearer parsing, 401 paths
 │   ├── test_cache.py          # semantic cache + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
@@ -138,6 +156,25 @@ llm-gateway/
 └── README.md
 ```
 
+## Issuing API keys
+
+A tenant works without a key until one is set; once set, the key is
+required for that tenant. Generate the stored hash and save it — the
+key itself is never stored:
+
+```bash
+python -m app.security.api_keys <the-new-key>
+# prints the SHA-256 hex digest
+```
+
+```sql
+UPDATE tenant_config SET api_key_hash = '<digest>' WHERE tenant_id = 'acme';
+```
+
+Then call with `Authorization: Bearer <the-new-key>`. The key alone
+identifies the tenant; `X-Tenant-ID` is optional, and must match the
+key's tenant when sent.
+
 ## How to run
 
 1. Copy `.env.example` to `.env` and set `OPENAI_API_KEY` (and optionally `ANTHROPIC_API_KEY`).
@@ -150,7 +187,7 @@ llm-gateway/
    Or run everything: `docker-compose up --build`
 3. API: http://localhost:8000  
    - Docs: http://localhost:8000/docs  
-   - Chat: `POST /v1/chat/completions` (OpenAI-compatible body; use header `X-Tenant-ID` for tenant).  
+   - Chat: `POST /v1/chat/completions` (OpenAI-compatible body; use header `X-Tenant-ID` for tenant, or `Authorization: Bearer <key>` for a tenant with a key set).  
    - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors`
 
 ## API documentation
@@ -163,8 +200,9 @@ cache.
 
 ## Tests
 
-150 pytest tests covering the semantic cache, fallback/provider routing,
-the injection scanner, per-tenant rate limiting, the full proxy flow,
+163 pytest tests covering the semantic cache, fallback/provider routing,
+the injection scanner, per-tenant rate limiting, API-key authentication
+(hashing, bearer parsing, and the 401 paths at the proxy), the full proxy flow,
 provider response conversion, tenant scoping, tool calling (including
 Anthropic conversion and streamed tool_use), and the dashboard
 endpoints. They run with **no external services**: Redis is replaced by an in-memory
