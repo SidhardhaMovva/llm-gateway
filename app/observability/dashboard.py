@@ -5,11 +5,16 @@ Data from PostgreSQL (audit_log, usage_aggregates).
 from datetime import date, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from app.db import init_db
+from app.security.admin_auth import require_admin_key
 
-router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+router = APIRouter(
+    prefix="/dashboard",
+    tags=["dashboard"],
+    dependencies=[Depends(require_admin_key)],
+)
 
 
 @router.get("/usage")

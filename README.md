@@ -103,10 +103,16 @@ zero tokens, the same convention as a cache hit.
   that also means a keyless tenant is only as safe as the secrecy of
   its tenant id. Keys are single per tenant with no rotation or expiry
   built in — rotate by issuing a new key and updating the stored hash.
+- *Dashboard auth is one shared admin key.* Set `GATEWAY_ADMIN_KEY`
+  and every dashboard request must carry it as an `X-Admin-Key`
+  header; the check runs before any database query, so a rejected
+  caller learns nothing about the tables. With no key set the
+  dashboard stays open for local development. One shared secret means
+  no per-user accounts and no audit of who viewed the dashboard —
+  rotate it by restarting with a new value.
 
-**Limitations.** The dashboard has no authentication. The injection
-scanner is a pattern list, not a classifier, and will miss novel
-phrasings.
+**Limitations.** The injection scanner is a pattern list, not a
+classifier, and will miss novel phrasings.
 
 ## Structure
 
@@ -122,6 +128,7 @@ llm-gateway/
 │   │   ├── semantic_cache.py
 │   │   └── redis_client.py
 │   ├── security/
+│   │   ├── admin_auth.py        # dashboard admin-key authentication
 │   │   ├── api_keys.py          # per-tenant API-key authentication
 │   │   ├── injection_scanner.py
 │   │   ├── permissions.py
@@ -138,6 +145,7 @@ llm-gateway/
 │   └── init.sql
 ├── tests/
 │   ├── conftest.py            # in-memory fake Redis + fixtures
+│   ├── test_admin_auth.py     # dashboard admin key: open/401 paths, DB untouched on reject
 │   ├── test_api_keys.py       # API-key auth: hashing, bearer parsing, 401 paths
 │   ├── test_cache.py          # semantic cache + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
@@ -175,6 +183,23 @@ Then call with `Authorization: Bearer <the-new-key>`. The key alone
 identifies the tenant; `X-Tenant-ID` is optional, and must match the
 key's tenant when sent.
 
+## Protecting the dashboard
+
+The dashboard shows usage and cost for every tenant. Set an admin key
+and it is required on every dashboard request:
+
+```bash
+GATEWAY_ADMIN_KEY=<a-long-random-secret>
+```
+
+```bash
+curl -H "X-Admin-Key: <a-long-random-secret>" http://localhost:8000/dashboard/usage
+```
+
+Without the key set, the dashboard stays open for local development.
+A request with a missing or wrong key is rejected with 401 before any
+database query runs. `/health` and `/` stay public either way.
+
 ## How to run
 
 1. Copy `.env.example` to `.env` and set `OPENAI_API_KEY` (and optionally `ANTHROPIC_API_KEY`).
@@ -188,7 +213,7 @@ key's tenant when sent.
 3. API: http://localhost:8000  
    - Docs: http://localhost:8000/docs  
    - Chat: `POST /v1/chat/completions` (OpenAI-compatible body; use header `X-Tenant-ID` for tenant, or `Authorization: Bearer <key>` for a tenant with a key set).  
-   - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors`
+   - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors` (send `X-Admin-Key` when `GATEWAY_ADMIN_KEY` is set)
 
 ## API documentation
 
@@ -200,9 +225,11 @@ cache.
 
 ## Tests
 
-163 pytest tests covering the semantic cache, fallback/provider routing,
+177 pytest tests covering the semantic cache, fallback/provider routing,
 the injection scanner, per-tenant rate limiting, API-key authentication
-(hashing, bearer parsing, and the 401 paths at the proxy), the full proxy flow,
+(hashing, bearer parsing, and the 401 paths at the proxy), dashboard
+admin-key authentication (open when unset, 401 before any query when
+set), the full proxy flow,
 provider response conversion, tenant scoping, tool calling (including
 Anthropic conversion and streamed tool_use), and the dashboard
 endpoints. They run with **no external services**: Redis is replaced by an in-memory
