@@ -25,22 +25,27 @@ never re-implements model behaviour.
 1. **Rate limit** (Redis fixed window, per tenant, default 60 rpm). Cheap
    and early, so an abusive tenant is stopped before any embedding or
    provider call is paid for.
-2. **Prompt injection scan** (pattern list over the messages). Rejected
+2. **Daily spend cap.** A tenant with a `daily_spend_limit_usd` set in
+   `tenant_config` is rejected with 402 once today's spend in
+   `usage_aggregates` reaches the cap. It runs after the rate limit so
+   an over-budget tenant cannot hammer the database, and before the
+   cache and the provider so no further provider spend can follow.
+3. **Prompt injection scan** (pattern list over the messages). Rejected
    requests never reach a provider or the cache.
-3. **Tenant scoping.** Tool calls are stripped when the tenant is not
+4. **Tenant scoping.** Tool calls are stripped when the tenant is not
    allowed them, and the tenant's system prompt override is merged in
    front of the caller's system messages, so one tenant's instructions
    can never leak into another tenant's request.
-4. **Semantic cache lookup** (non-streaming only). The prompt is embedded
+5. **Semantic cache lookup** (non-streaming only). The prompt is embedded
    with `text-embedding-3-small` and compared by cosine similarity
    against stored prompts; a match at 0.95 or above returns the stored
    response without calling a provider.
-5. **Provider call with fallback.** The model name picks the provider
+6. **Provider call with fallback.** The model name picks the provider
    (`claude-*` → Anthropic, everything else → OpenAI); Anthropic
    responses are converted to OpenAI shape so clients see one format.
    On a provider error the gateway retries once with a cheaper fallback
    model from a fixed map (e.g. `gpt-4` → `gpt-3.5-turbo`).
-6. **Audit + cache write.** Token counts, latency, estimated cost, and
+7. **Audit + cache write.** Token counts, latency, estimated cost, and
    cache hits are written to PostgreSQL; successful responses are stored
    in the cache.
 
@@ -103,6 +108,17 @@ zero tokens, the same convention as a cache hit.
   that also means a keyless tenant is only as safe as the secrecy of
   its tenant id. Keys are single per tenant with no rotation or expiry
   built in — rotate by issuing a new key and updating the stored hash.
+- *Daily spend cap is a daily on/off switch, not a budget ledger.* A
+  tenant with no `daily_spend_limit_usd` set is never capped. When set,
+  the gateway rejects the tenant's requests with 402 for the rest of
+  the day once today's spend reaches the cap — including requests that
+  would have hit the cache, because the check runs in the pre-flight
+  before the cache lookup. Spend is read from `usage_aggregates`, which
+  the audit logger updates per request, so the figure lags at most one
+  request behind reality. Set or raise a cap with:
+  `UPDATE tenant_config SET daily_spend_limit_usd = 10.00 WHERE tenant_id = 'acme';`
+  and clear it with `NULL`. The cap is per calendar day (server date)
+  and resets automatically at midnight; there is no monthly cap.
 - *Dashboard auth is one shared admin key.* Set `GATEWAY_ADMIN_KEY`
   and every dashboard request must carry it as an `X-Admin-Key`
   header; the check runs before any database query, so a rejected
@@ -135,7 +151,7 @@ llm-gateway/
 │   │   └── prompt_isolation.py
 │   ├── observability/
 │   │   ├── audit_logger.py
-│   │   ├── usage_tracker.py
+│   │   ├── usage_tracker.py   # daily spend cap + cost tracking helpers
 │   │   └── dashboard.py
 │   ├── rate_limiter.py
 │   ├── fallback.py
@@ -154,6 +170,7 @@ llm-gateway/
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
 │   ├── test_rate_limiter.py
+│   ├── test_spend_cap.py    # daily spend cap: unit, DB read, pre-flight 402
 │   ├── test_streaming.py      # SSE streaming + fallback before first chunk
 │   ├── test_tenant_scoping.py # tool permissions + system prompt isolation
 │   └── test_tools.py          # tool calling: conversion, forwarding, cache rules, streaming tool_use
@@ -225,8 +242,10 @@ cache.
 
 ## Tests
 
-177 pytest tests covering the semantic cache, fallback/provider routing,
-the injection scanner, per-tenant rate limiting, API-key authentication
+188 pytest tests covering the semantic cache, fallback/provider routing,
+the injection scanner, per-tenant rate limiting, per-tenant daily spend
+caps (unit, database read, and the 402 in the pre-flight for both the
+regular and streaming paths), API-key authentication
 (hashing, bearer parsing, and the 401 paths at the proxy), dashboard
 admin-key authentication (open when unset, 401 before any query when
 set), the full proxy flow,

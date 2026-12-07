@@ -48,12 +48,19 @@ CREATE TABLE IF NOT EXISTS tenant_config (
     -- has no key and is still identified by the X-Tenant-ID header alone.
     -- Generate a digest with: python -m app.security.api_keys <key>
     api_key_hash TEXT,
+    -- Daily provider-spend cap in USD, or NULL for no cap. When set, the
+    -- gateway rejects the tenant's chat requests with 402 once today's
+    -- spend in usage_aggregates reaches this amount.
+    daily_spend_limit_usd DECIMAL(12, 6),
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- For databases created before the api_key_hash column existed.
 ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS api_key_hash TEXT;
+
+-- For databases created before the daily spend cap existed.
+ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS daily_spend_limit_usd DECIMAL(12, 6);
 
 -- Seed a default tenant for testing
 INSERT INTO tenant_config (tenant_id, rate_limit_rpm)

@@ -85,10 +85,31 @@ async def get_tenant_config(tenant_id: str) -> Optional[dict]:
     pool = await init_db()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override, api_key_hash FROM tenant_config WHERE tenant_id = $1",
+            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override, api_key_hash, daily_spend_limit_usd FROM tenant_config WHERE tenant_id = $1",
             tenant_id,
         )
         return dict(row) if row else None
+
+
+async def get_today_spend_usd(tenant_id: str) -> float:
+    """Total estimated provider spend for this tenant today, in USD.
+
+    Reads usage_aggregates, which the audit logger updates on every
+    request, so the figure is only as fresh as the last audited request.
+    Returns 0.0 when the tenant has no rows for today.
+    """
+    pool = await init_db()
+    async with pool.acquire() as conn:
+        total = await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(total_cost_usd), 0)
+            FROM usage_aggregates
+            WHERE tenant_id = $1 AND date = $2
+            """,
+            tenant_id,
+            date.today(),
+        )
+    return float(total or 0)
 
 
 async def get_tenant_id_by_api_key_hash(api_key_hash: str) -> Optional[str]:

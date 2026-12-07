@@ -16,6 +16,7 @@ from app.security.injection_scanner import scan_messages
 from app.security.permissions import scope_tools_for_tenant
 from app.security.prompt_isolation import apply_system_prompt_isolation
 from app.observability.audit_logger import log_request
+from app.observability.usage_tracker import check_spend_cap
 from app.providers import openai_provider, anthropic_provider
 
 
@@ -33,8 +34,8 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
 
     Returns the tenant config and the (possibly rewritten) request fields.
     Raises 401 when the caller cannot prove which tenant it is, 429 when
-    the tenant is over its rate limit, 400 when the prompt trips the
-    injection scanner.
+    the tenant is over its rate limit, 402 when the tenant has spent its
+    daily budget, 400 when the prompt trips the injection scanner.
     """
     # 0. Authenticate: a bearer API key identifies the tenant; a tenant
     # with a key configured cannot be called on the header alone. This
@@ -56,12 +57,18 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     if not allowed:
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
-    # 2. Prompt injection scan
+    # 2. Daily spend cap. Runs after the rate limit, so an over-budget
+    # tenant hammering the endpoint is still rate-limited before it can
+    # hit the database on every request, and before the injection scan
+    # and cache lookup, so no provider spend can follow.
+    await check_spend_cap(tenant_config, tenant_id)
+
+    # 3. Prompt injection scan
     safe, match = scan_messages(messages)
     if not safe:
         raise HTTPException(status_code=400, detail=f"Prompt injection pattern detected: {match}")
 
-    # 3. Permission scope + system prompt isolation
+    # 4. Permission scope + system prompt isolation
     tools, tool_choice = scope_tools_for_tenant(
         tenant_config,
         tools,
@@ -137,7 +144,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     tool_choice = ctx["tool_choice"]
     prompt_text = ctx["prompt_text"]
 
-    # 4. Semantic cache lookup (non-stream only). Tool requests skip the
+    # 5. Semantic cache lookup (non-stream only). Tool requests skip the
     # cache: a stored plain-text answer would be wrong for a request that
     # asked the model to call a tool, and a tool-call response is not a
     # reusable answer for the next caller.
@@ -157,7 +164,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         )
         return cached
 
-    # 5. Route to provider with fallback
+    # 6. Route to provider with fallback
     provider = get_provider(model)
     provider_name = provider
     used_model = model
@@ -200,7 +207,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
 
     latency_ms = int((time.perf_counter() - start) * 1000)
 
-    # 6. Normalize response and extract usage for audit
+    # 7. Normalize response and extract usage for audit
     if provider == "anthropic" and resp is not None:
         openai_style = anthropic_provider.anthropic_response_to_openai_style(resp)
         usage = openai_style.get("usage", {})
