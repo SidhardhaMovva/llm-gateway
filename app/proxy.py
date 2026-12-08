@@ -13,7 +13,7 @@ from app.rate_limiter import check_rate_limit
 from app.fallback import get_fallback_model, get_provider
 from app.security.api_keys import authenticate_request
 from app.security.injection_scanner import scan_messages
-from app.security.permissions import scope_tools_for_tenant
+from app.security.permissions import is_model_allowed, scope_tools_for_tenant
 from app.security.prompt_isolation import apply_system_prompt_isolation
 from app.observability.audit_logger import log_request
 from app.observability.usage_tracker import check_spend_cap
@@ -34,7 +34,8 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
 
     Returns the tenant config and the (possibly rewritten) request fields.
     Raises 401 when the caller cannot prove which tenant it is, 429 when
-    the tenant is over its rate limit, 402 when the tenant has spent its
+    the tenant is over its rate limit, 403 when the requested model is
+    not in the tenant's allowlist, 402 when the tenant has spent its
     daily budget, 400 when the prompt trips the injection scanner.
     """
     # 0. Authenticate: a bearer API key identifies the tenant; a tenant
@@ -57,18 +58,26 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     if not allowed:
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
-    # 2. Daily spend cap. Runs after the rate limit, so an over-budget
+    # 2. Model allowlist. The check is free — the config is already
+    # loaded — so a request for a model the tenant may not use is
+    # rejected before the gateway spends a database read on the cap.
+    if not is_model_allowed(tenant_config, model):
+        raise HTTPException(
+            status_code=403, detail=f"Model '{model}' is not allowed for this tenant"
+        )
+
+    # 3. Daily spend cap. Runs after the rate limit, so an over-budget
     # tenant hammering the endpoint is still rate-limited before it can
     # hit the database on every request, and before the injection scan
     # and cache lookup, so no provider spend can follow.
     await check_spend_cap(tenant_config, tenant_id)
 
-    # 3. Prompt injection scan
+    # 4. Prompt injection scan
     safe, match = scan_messages(messages)
     if not safe:
         raise HTTPException(status_code=400, detail=f"Prompt injection pattern detected: {match}")
 
-    # 4. Permission scope + system prompt isolation
+    # 5. Permission scope + system prompt isolation
     tools, tool_choice = scope_tools_for_tenant(
         tenant_config,
         tools,
@@ -144,7 +153,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     tool_choice = ctx["tool_choice"]
     prompt_text = ctx["prompt_text"]
 
-    # 5. Semantic cache lookup (non-stream only). Tool requests skip the
+    # 6. Semantic cache lookup (non-stream only). Tool requests skip the
     # cache: a stored plain-text answer would be wrong for a request that
     # asked the model to call a tool, and a tool-call response is not a
     # reusable answer for the next caller.
@@ -164,7 +173,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         )
         return cached
 
-    # 6. Route to provider with fallback
+    # 7. Route to provider with fallback
     provider = get_provider(model)
     provider_name = provider
     used_model = model
@@ -179,6 +188,11 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     except Exception as e:
         error_msg = str(e)
         fallback_model = get_fallback_model(provider, model)
+        if fallback_model and not is_model_allowed(ctx["tenant_config"], fallback_model):
+            # The fallback model is outside this tenant's allowlist, so
+            # the request fails instead of landing on a model the tenant
+            # is not allowed to use.
+            fallback_model = None
         if fallback_model:
             used_model = fallback_model
             provider = get_provider(fallback_model)
@@ -207,7 +221,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
 
     latency_ms = int((time.perf_counter() - start) * 1000)
 
-    # 7. Normalize response and extract usage for audit
+    # 8. Normalize response and extract usage for audit
     if provider == "anthropic" and resp is not None:
         openai_style = anthropic_provider.anthropic_response_to_openai_style(resp)
         usage = openai_style.get("usage", {})
@@ -361,6 +375,11 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
     except Exception as e:
         error_msg = str(e)
         fallback_model = get_fallback_model(provider, model)
+        if fallback_model and not is_model_allowed(ctx["tenant_config"], fallback_model):
+            # The fallback model is outside this tenant's allowlist, so
+            # the request fails instead of landing on a model the tenant
+            # is not allowed to use.
+            fallback_model = None
         if not fallback_model:
             raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
         used_model = fallback_model
