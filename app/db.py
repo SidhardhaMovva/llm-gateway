@@ -85,7 +85,7 @@ async def get_tenant_config(tenant_id: str) -> Optional[dict]:
     pool = await init_db()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override, api_key_hash, daily_spend_limit_usd FROM tenant_config WHERE tenant_id = $1",
+            "SELECT tenant_id, rate_limit_rpm, allowed_models, allow_tool_calls, system_prompt_override, api_key_hash, daily_spend_limit_usd, max_tokens_limit FROM tenant_config WHERE tenant_id = $1",
             tenant_id,
         )
         return dict(row) if row else None

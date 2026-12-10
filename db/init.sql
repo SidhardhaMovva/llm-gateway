@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS tenant_config (
     -- gateway rejects the tenant's chat requests with 402 once today's
     -- spend in usage_aggregates reaches this amount.
     daily_spend_limit_usd DECIMAL(12, 6),
+    -- Per-request completion-token ceiling, or NULL for no cap. When set,
+    -- a request asking for more is rejected with 403, and a request that
+    -- omits max_tokens is sent to the provider with this value, so the
+    -- cap cannot be bypassed by leaving the field out.
+    max_tokens_limit INT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -61,6 +66,9 @@ ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS api_key_hash TEXT;
 
 -- For databases created before the daily spend cap existed.
 ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS daily_spend_limit_usd DECIMAL(12, 6);
+
+-- For databases created before the per-tenant max_tokens cap existed.
+ALTER TABLE tenant_config ADD COLUMN IF NOT EXISTS max_tokens_limit INT;
 
 -- Seed a default tenant for testing
 INSERT INTO tenant_config (tenant_id, rate_limit_rpm)

@@ -33,29 +33,36 @@ never re-implements model behaviour.
    variant of it (`claude-3-opus` allows `claude-3-opus-20240229`),
    but never a new model family (`gpt-4` does not allow `gpt-4o`).
    A tenant with no list stored may call any model.
-3. **Daily spend cap.** A tenant with a `daily_spend_limit_usd` set in
+3. **Per-request max_tokens cap.** A tenant with a `max_tokens_limit`
+   set in `tenant_config` gets any request asking for more rejected
+   with 403; a request that omits `max_tokens` is sent to the provider
+   with the limit as its value, so the cap cannot be bypassed by
+   leaving the field out. The check is free — the config is already
+   loaded — so it runs before the database read for the spend cap.
+   A tenant with no limit stored is unaffected.
+4. **Daily spend cap.** A tenant with a `daily_spend_limit_usd` set in
    `tenant_config` is rejected with 402 once today's spend in
    `usage_aggregates` reaches the cap. It runs after the rate limit so
    an over-budget tenant cannot hammer the database, and before the
    cache and the provider so no further provider spend can follow.
-4. **Prompt injection scan** (pattern list over the messages). Rejected
+5. **Prompt injection scan** (pattern list over the messages). Rejected
    requests never reach a provider or the cache.
-5. **Tenant scoping.** Tool calls are stripped when the tenant is not
+6. **Tenant scoping.** Tool calls are stripped when the tenant is not
    allowed them, and the tenant's system prompt override is merged in
    front of the caller's system messages, so one tenant's instructions
    can never leak into another tenant's request.
-6. **Semantic cache lookup** (non-streaming only). The prompt is embedded
+7. **Semantic cache lookup** (non-streaming only). The prompt is embedded
    with `text-embedding-3-small` and compared by cosine similarity
    against stored prompts; a match at 0.95 or above returns the stored
    response without calling a provider.
-7. **Provider call with fallback.** The model name picks the provider
+8. **Provider call with fallback.** The model name picks the provider
    (`claude-*` → Anthropic, everything else → OpenAI); Anthropic
    responses are converted to OpenAI shape so clients see one format.
    On a provider error the gateway retries once with a cheaper fallback
    model from a fixed map (e.g. `gpt-4` → `gpt-3.5-turbo`), but only
    when that fallback model is also in the tenant's allowlist — a
    failure never lands a tenant on a model it is not allowed to use.
-8. **Audit + cache write.** Token counts, latency, estimated cost, and
+9. **Audit + cache write.** Token counts, latency, estimated cost, and
    cache hits are written to PostgreSQL; successful responses are stored
    in the cache.
 
@@ -129,6 +136,16 @@ zero tokens, the same convention as a cache hit.
   development working without setup. Change a tenant's list with:
   `UPDATE tenant_config SET allowed_models = ARRAY['gpt-3.5-turbo']
   WHERE tenant_id = 'acme';`
+- *Per-request max_tokens cap is a ceiling, not a default.* A tenant
+  with no `max_tokens_limit` set is never capped. When set, a request
+  asking for more is rejected with 403, and a request that omits
+  `max_tokens` is sent to the provider with the limit as its value —
+  otherwise the cap could be bypassed by leaving the field out and
+  letting the provider run to its own default. The cap bounds one
+  request's completion, not a tenant's total usage; the daily spend
+  cap is what bounds the day. Set it with:
+  `UPDATE tenant_config SET max_tokens_limit = 1000 WHERE tenant_id = 'acme';`
+  and clear it with `NULL`.
 - *Daily spend cap is a daily on/off switch, not a budget ledger.* A
   tenant with no `daily_spend_limit_usd` set is never capped. When set,
   the gateway rejects the tenant's requests with 402 for the rest of
@@ -168,7 +185,7 @@ llm-gateway/
 │   │   ├── admin_auth.py        # dashboard admin-key authentication
 │   │   ├── api_keys.py          # per-tenant API-key authentication
 │   │   ├── injection_scanner.py
-│   │   ├── permissions.py       # tool permissions + model allowlist
+│   │   ├── permissions.py       # tool permissions + model allowlist + max_tokens cap
 │   │   └── prompt_isolation.py
 │   ├── observability/
 │   │   ├── audit_logger.py
@@ -188,6 +205,7 @@ llm-gateway/
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
 │   ├── test_injection_scanner.py
+│   ├── test_max_tokens_limit.py  # per-tenant max_tokens cap: 403 over the limit, limit applied when omitted
 │   ├── test_model_allowlist.py  # allowlist: matching, 403 in pre-flight, fallback gating
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
@@ -264,10 +282,13 @@ cache.
 
 ## Tests
 
-202 pytest tests covering the semantic cache, fallback/provider routing,
+213 pytest tests covering the semantic cache, fallback/provider routing,
 the injection scanner, per-tenant rate limiting, per-tenant model
 allowlist (matching rules, the 403 in the pre-flight for both the
-regular and streaming paths, and fallback gating), per-tenant daily spend
+regular and streaming paths, and fallback gating), per-tenant
+max_tokens cap (the 403 over the limit on both paths, the limit
+applied when the request omits max_tokens, and no cap configured),
+per-tenant daily spend
 caps (unit, database read, and the 402 in the pre-flight for both the
 regular and streaming paths), API-key authentication
 (hashing, bearer parsing, and the 401 paths at the proxy), dashboard

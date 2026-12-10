@@ -37,3 +37,28 @@ def is_model_allowed(tenant_config: Optional[dict], model: str) -> bool:
     if allowed is None:
         return True
     return any(model == entry or model.startswith(entry + "-") for entry in allowed)
+
+
+def resolve_max_tokens(
+    tenant_config: Optional[dict], requested: Optional[int]
+) -> Optional[int]:
+    """The effective max_tokens for this request under the tenant's cap.
+
+    The tenant's ``max_tokens_limit`` (from tenant_config) is a ceiling
+    on completion tokens per request. A tenant with no config, or no
+    limit stored, is unaffected and the request passes through as-is.
+    A request asking for more than the limit raises ValueError; a
+    request that omits max_tokens gets the limit applied as its value,
+    so the cap cannot be bypassed by leaving the field out and letting
+    the provider run to its own default.
+    """
+    if tenant_config is None:
+        return requested
+    limit = tenant_config.get("max_tokens_limit")
+    if limit is None:
+        return requested
+    if requested is not None and requested > limit:
+        raise ValueError(
+            f"Requested max_tokens {requested} exceeds this tenant's limit of {limit}"
+        )
+    return limit if requested is None else requested
