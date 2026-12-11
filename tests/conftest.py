@@ -39,6 +39,9 @@ class FakeRedis:
         self.expire_calls.append((key, seconds))
         return True
 
+    async def ping(self):
+        return True
+
     async def close(self):
         return None
 

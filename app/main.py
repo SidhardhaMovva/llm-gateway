@@ -1,6 +1,7 @@
 """
 FastAPI app: proxy endpoint + dashboard routes.
 """
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -8,14 +9,18 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.proxy import proxy_chat, open_chat_stream, stream_chat_response
 from app.observability.dashboard import router as dashboard_router
-from app.db import init_db, close_db
-from app.cache.redis_client import close_redis
+from app.db import init_db, close_db, ping_db
+from app.cache.redis_client import close_redis, get_redis, ping_redis
 from app.schemas import ChatRequest
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    # Create the Redis client at startup too, so the readiness probe
+    # has something to ping before the first chat request arrives.
+    # Creating the client does not connect; the ping does.
+    await get_redis()
     yield
     await close_db()
     await close_redis()
@@ -33,7 +38,32 @@ app.include_router(dashboard_router)
 
 @app.get("/health")
 async def health():
+    """Liveness: the process is up. Deliberately checks nothing else,
+    so an orchestrator does not restart the gateway just because a
+    dependency is down; that is what /health/ready reports."""
     return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """Readiness: PostgreSQL and Redis both answer within a timeout.
+
+    Both are on the serving path — auth and the audit log read
+    PostgreSQL, rate limiting reads Redis — so either one down means
+    chat requests would fail. Returns 503 with a per-dependency status
+    (no error detail, which could carry connection strings) so a load
+    balancer can stop sending traffic until both recover.
+    """
+    db_ok, redis_ok = await asyncio.gather(ping_db(), ping_redis())
+    checks = {
+        "postgres": "ok" if db_ok else "error",
+        "redis": "ok" if redis_ok else "error",
+    }
+    if db_ok and redis_ok:
+        return {"status": "ready", "checks": checks}
+    return JSONResponse(
+        status_code=503, content={"status": "not_ready", "checks": checks}
+    )
 
 
 @app.post("/v1/chat/completions")
@@ -57,6 +87,7 @@ async def root():
         "service": "LLM Gateway",
         "docs": "/docs",
         "health": "/health",
+        "ready": "/health/ready",
         "chat": "POST /v1/chat/completions",
         "dashboard": "/dashboard/usage | /dashboard/latency | /dashboard/cache | /dashboard/errors",
     }

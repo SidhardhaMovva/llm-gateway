@@ -2,6 +2,7 @@
 PostgreSQL connection and helpers for audit log and usage.
 Uses asyncpg for async connection pool.
 """
+import asyncio
 import os
 import asyncpg
 from datetime import date
@@ -35,6 +36,24 @@ async def close_db() -> None:
     if _pool is not None:
         await _pool.close()
         _pool = None
+
+
+async def ping_db(timeout_seconds: float = 2.0) -> bool:
+    """True when PostgreSQL answers a trivial query within the timeout.
+
+    Used by the readiness probe. It never creates the pool: if startup
+    has not opened one (or it has been closed), the gateway is not
+    ready to serve, and creating a pool here would hide that. Any
+    failure, including a timeout, is reported as False rather than
+    raised, and no error detail leaves this function.
+    """
+    if _pool is None:
+        return False
+    try:
+        await asyncio.wait_for(_pool.fetchval("SELECT 1"), timeout_seconds)
+    except Exception:
+        return False
+    return True
 
 
 @asynccontextmanager

@@ -1,6 +1,7 @@
 """
 Redis connection for semantic cache and rate limiting.
 """
+import asyncio
 import os
 import json
 from typing import Any, Optional
@@ -26,6 +27,23 @@ async def close_redis() -> None:
     if _client is not None:
         await _client.close()
         _client = None
+
+
+async def ping_redis(timeout_seconds: float = 2.0) -> bool:
+    """True when Redis answers PING within the timeout.
+
+    Used by the readiness probe. Rate limiting reads Redis on every
+    chat request, so a dead Redis means the gateway cannot serve,
+    even though the semantic cache alone would degrade quietly.
+    Like ping_db, this never creates the client and never raises.
+    """
+    if _client is None:
+        return False
+    try:
+        await asyncio.wait_for(_client.ping(), timeout_seconds)
+    except Exception:
+        return False
+    return True
 
 
 async def get_json(key: str) -> Optional[Any]:

@@ -164,6 +164,15 @@ zero tokens, the same convention as a cache hit.
   dashboard stays open for local development. One shared secret means
   no per-user accounts and no audit of who viewed the dashboard —
   rotate it by restarting with a new value.
+- *Liveness and readiness are separate probes.* `GET /health` only
+  proves the process is up, so an orchestrator never restarts the
+  gateway because a dependency is down. `GET /health/ready` pings
+  PostgreSQL (`SELECT 1`) and Redis (`PING`) with a two-second timeout
+  each and returns 503 with a per-dependency status when either fails:
+  both sit on the serving path (auth and audit read PostgreSQL, rate
+  limiting reads Redis), so either one down means chat requests would
+  fail and traffic should go elsewhere. The response carries no error
+  detail, which could otherwise leak connection strings.
 
 **Limitations.** The injection scanner is a pattern list, not a
 classifier, and will miss novel phrasings.
@@ -204,6 +213,7 @@ llm-gateway/
 │   ├── test_cache.py          # semantic cache + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
+│   ├── test_health.py         # liveness/readiness probes + dependency pings
 │   ├── test_injection_scanner.py
 │   ├── test_max_tokens_limit.py  # per-tenant max_tokens cap: 403 over the limit, limit applied when omitted
 │   ├── test_model_allowlist.py  # allowlist: matching, 403 in pre-flight, fallback gating
@@ -270,7 +280,8 @@ database query runs. `/health` and `/` stay public either way.
 3. API: http://localhost:8000  
    - Docs: http://localhost:8000/docs  
    - Chat: `POST /v1/chat/completions` (OpenAI-compatible body; use header `X-Tenant-ID` for tenant, or `Authorization: Bearer <key>` for a tenant with a key set).  
-   - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors` (send `X-Admin-Key` when `GATEWAY_ADMIN_KEY` is set)
+   - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors` (send `X-Admin-Key` when `GATEWAY_ADMIN_KEY` is set)  
+   - Probes: `GET /health` (liveness), `GET /health/ready` (readiness: 503 until PostgreSQL and Redis both answer)
 
 ## API documentation
 
@@ -282,7 +293,9 @@ cache.
 
 ## Tests
 
-213 pytest tests covering the semantic cache, fallback/provider routing,
+226 pytest tests covering the semantic cache, fallback/provider routing,
+the liveness/readiness probes (503 per dependency, ping timeout and
+error paths),
 the injection scanner, per-tenant rate limiting, per-tenant model
 allowlist (matching rules, the 403 in the pre-flight for both the
 regular and streaming paths, and fallback gating), per-tenant
