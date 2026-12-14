@@ -1,4 +1,4 @@
-"""Real tests for the semantic cache and the Redis JSON helpers."""
+"""Tests for the semantic cache and the Redis JSON helpers."""
 import pytest
 
 from app.cache import redis_client, semantic_cache
@@ -65,22 +65,22 @@ def test_incr_sets_expiry_only_when_counter_created(fake_redis, run):
 
 def test_cache_miss_on_empty_cache(fake_redis, run, monkeypatch):
     monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
-    assert run(semantic_cache.get_cached_response("hello there")) is None
+    assert run(semantic_cache.get_cached_response("hello there", tenant_id="acme", model="gpt-4")) is None
 
 
 def test_cache_store_then_similar_prompt_hits(fake_redis, run, monkeypatch):
     monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
     response = {"id": "chatcmpl-1", "choices": [{"message": {"content": "Hi!"}}]}
-    run(semantic_cache.set_cached_response("hello world", response))
+    run(semantic_cache.set_cached_response("hello world", response, tenant_id="acme", model="gpt-4"))
     # A different prompt with the same embedding direction must hit.
-    assert run(semantic_cache.get_cached_response("hello again")) == response
+    assert run(semantic_cache.get_cached_response("hello again", tenant_id="acme", model="gpt-4")) == response
 
 
 def test_cache_unrelated_prompt_misses(fake_redis, run, monkeypatch):
     monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
-    run(semantic_cache.set_cached_response("hello world", {"id": "x"}))
+    run(semantic_cache.set_cached_response("hello world", {"id": "x"}, tenant_id="acme", model="gpt-4"))
     # Orthogonal embedding -> similarity 0 < threshold -> miss.
-    assert run(semantic_cache.get_cached_response("goodbye world")) is None
+    assert run(semantic_cache.get_cached_response("goodbye world", tenant_id="acme", model="gpt-4")) is None
 
 
 def test_cache_lookup_survives_embedding_failure(fake_redis, run, monkeypatch):
@@ -88,7 +88,7 @@ def test_cache_lookup_survives_embedding_failure(fake_redis, run, monkeypatch):
         raise RuntimeError("embedding API down")
 
     monkeypatch.setattr(semantic_cache, "get_embedding", broken_embedding)
-    assert run(semantic_cache.get_cached_response("hello")) is None
+    assert run(semantic_cache.get_cached_response("hello", tenant_id="acme", model="gpt-4")) is None
 
 
 def test_cache_store_survives_embedding_failure(fake_redis, run, monkeypatch):
@@ -97,5 +97,89 @@ def test_cache_store_survives_embedding_failure(fake_redis, run, monkeypatch):
 
     monkeypatch.setattr(semantic_cache, "get_embedding", broken_embedding)
     # Must not raise, and must not store anything.
-    run(semantic_cache.set_cached_response("hello", {"id": "x"}))
+    run(semantic_cache.set_cached_response("hello", {"id": "x"}, tenant_id="acme", model="gpt-4"))
     assert fake_redis.data == {}
+
+
+# ---------- cache scoping: tenant + model ----------
+
+def test_cache_entry_for_another_model_does_not_hit(fake_redis, run, monkeypatch):
+    # A response cached from the cheaper fallback model must not be
+    # served to a request that asked for the primary model, even when
+    # the prompt matches.
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    run(
+        semantic_cache.set_cached_response(
+            "hello world", {"id": "fallback"}, tenant_id="acme", model="gpt-3.5-turbo"
+        )
+    )
+    assert (
+        run(
+            semantic_cache.get_cached_response(
+                "hello again", tenant_id="acme", model="gpt-4"
+            )
+        )
+        is None
+    )
+    # The same entry still hits a request for the model that produced it.
+    assert run(
+        semantic_cache.get_cached_response(
+            "hello again", tenant_id="acme", model="gpt-3.5-turbo"
+        )
+    ) == {"id": "fallback"}
+
+
+def test_cache_entry_for_another_tenant_does_not_hit(fake_redis, run, monkeypatch):
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    run(
+        semantic_cache.set_cached_response(
+            "hello world", {"id": "acme-answer"}, tenant_id="acme", model="gpt-4"
+        )
+    )
+    assert (
+        run(
+            semantic_cache.get_cached_response(
+                "hello again", tenant_id="globex", model="gpt-4"
+            )
+        )
+        is None
+    )
+
+
+def test_cache_returns_the_entry_for_the_requested_model(fake_redis, run, monkeypatch):
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    run(
+        semantic_cache.set_cached_response(
+            "hello world", {"id": "cheap"}, tenant_id="acme", model="gpt-3.5-turbo"
+        )
+    )
+    run(
+        semantic_cache.set_cached_response(
+            "hello world", {"id": "primary"}, tenant_id="acme", model="gpt-4"
+        )
+    )
+    assert run(
+        semantic_cache.get_cached_response("hello again", tenant_id="acme", model="gpt-4")
+    ) == {"id": "primary"}
+
+
+def test_unscoped_legacy_entry_never_hits(fake_redis, run, monkeypatch):
+    # Entries written before tenant/model scoping carry neither field.
+    # They must not be served to anyone; they age out with the index TTL.
+    import json
+
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    fake_redis.data[semantic_cache.SEMANTIC_INDEX_KEY] = json.dumps(
+        [{"response_id": "legacy-1", "embedding": [1.0, 0.0]}]
+    )
+    fake_redis.data[f"{semantic_cache.SEMANTIC_PREFIX}resp:legacy-1"] = json.dumps(
+        {"id": "legacy"}
+    )
+    assert (
+        run(
+            semantic_cache.get_cached_response(
+                "hello again", tenant_id="acme", model="gpt-4"
+            )
+        )
+        is None
+    )

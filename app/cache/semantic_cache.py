@@ -40,9 +40,19 @@ async def _set_index(entries: list[dict], max_entries: int = MAX_CACHE_ENTRIES) 
     await r.set(SEMANTIC_INDEX_KEY, json.dumps(entries), ex=86400 * 7)  # 7 days
 
 
-async def get_cached_response(prompt_text: str) -> Optional[dict[str, Any]]:
+async def get_cached_response(
+    prompt_text: str, *, tenant_id: str, model: str
+) -> Optional[dict[str, Any]]:
     """
     Embed prompt, compare to stored embeddings; if similarity >= threshold, return cached response.
+
+    Only entries stored for the same tenant and the same model can hit.
+    A prompt alone does not identify a reusable answer: a response from
+    a cheaper fallback model must not be served to a request that asked
+    for the primary model, and one tenant's cached answer must not be
+    served to another tenant. Entries written before this scoping was
+    added carry no tenant/model and therefore never match; they age out
+    with the index TTL instead of being served unscoped.
     """
     try:
         query_embedding = await get_embedding(prompt_text)
@@ -56,6 +66,8 @@ async def get_cached_response(prompt_text: str) -> Optional[dict[str, Any]]:
     best_score = 0.0
     best_id = None
     for entry in index:
+        if entry.get("tenant_id") != tenant_id or entry.get("model") != model:
+            continue
         emb = entry.get("embedding")
         if not emb:
             continue
@@ -71,9 +83,21 @@ async def get_cached_response(prompt_text: str) -> Optional[dict[str, Any]]:
     return cached
 
 
-async def set_cached_response(prompt_text: str, response: dict[str, Any], ttl_seconds: int = 3600) -> None:
+async def set_cached_response(
+    prompt_text: str,
+    response: dict[str, Any],
+    *,
+    tenant_id: str,
+    model: str,
+    ttl_seconds: int = 3600,
+) -> None:
     """
     Embed prompt, store embedding + response in Redis, append to index.
+
+    The tenant and the model that actually produced the response are
+    stored on the index entry, so a later lookup can scope to them.
+    Callers pass the model that ran, which on a fallback is the
+    fallback model, not the one originally requested.
     """
     try:
         embedding = await get_embedding(prompt_text)
@@ -84,5 +108,12 @@ async def set_cached_response(prompt_text: str, response: dict[str, Any], ttl_se
     await set_json(f"{SEMANTIC_PREFIX}resp:{response_id}", response, ttl_seconds=ttl_seconds)
 
     index = await _get_index()
-    index.append({"response_id": response_id, "embedding": embedding})
+    index.append(
+        {
+            "response_id": response_id,
+            "embedding": embedding,
+            "tenant_id": tenant_id,
+            "model": model,
+        }
+    )
     await _set_index(index)

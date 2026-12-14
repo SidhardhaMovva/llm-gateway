@@ -53,8 +53,9 @@ never re-implements model behaviour.
    can never leak into another tenant's request.
 7. **Semantic cache lookup** (non-streaming only). The prompt is embedded
    with `text-embedding-3-small` and compared by cosine similarity
-   against stored prompts; a match at 0.95 or above returns the stored
-   response without calling a provider.
+   against stored prompts for the same tenant and the same model; a
+   match at 0.95 or above returns the stored response without calling
+   a provider.
 8. **Provider call with fallback.** The model name picks the provider
    (`claude-*` → Anthropic, everything else → OpenAI); Anthropic
    responses are converted to OpenAI shape so clients see one format.
@@ -109,6 +110,16 @@ zero tokens, the same convention as a cache hit.
   threshold is deliberately high — a wrong cached answer costs more
   than a provider call saves. The index is a linear scan, which is
   fine at 500 entries; past that it needs a real vector index.
+- *The cache is scoped to tenant and model.* A prompt alone does not
+  identify a reusable answer, so an entry only hits for the tenant
+  that produced it and the model that actually ran. A fallback
+  response is stored under the fallback model, so it is never served
+  to a request that asked for the primary model, and one tenant's
+  cached answer is never served to another. Scoping costs some hit
+  rate — the same prompt on two models is two entries — and that is
+  the right trade: serving the wrong model's answer is a correctness
+  bug, not a saving. Entries written before scoping carry no tenant
+  or model and never match; they age out with the index TTL.
 - *Fixed-window rate limiting, not sliding window.* Simpler to explain
   and to test; the known weakness is a burst straddling a window
   boundary.
@@ -210,7 +221,7 @@ llm-gateway/
 │   ├── conftest.py            # in-memory fake Redis + fixtures
 │   ├── test_admin_auth.py     # dashboard admin key: open/401 paths, DB untouched on reject
 │   ├── test_api_keys.py       # API-key auth: hashing, bearer parsing, 401 paths
-│   ├── test_cache.py          # semantic cache + cosine similarity + Redis helpers
+│   ├── test_cache.py          # semantic cache (tenant/model scoping) + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
 │   ├── test_health.py         # liveness/readiness probes + dependency pings
@@ -293,7 +304,9 @@ cache.
 
 ## Tests
 
-226 pytest tests covering the semantic cache, fallback/provider routing,
+230 pytest tests covering the semantic cache (including tenant/model
+scoping, so a fallback or another tenant's answer never hits),
+fallback/provider routing,
 the liveness/readiness probes (503 per dependency, ping timeout and
 error paths),
 the injection scanner, per-tenant rate limiting, per-tenant model

@@ -82,11 +82,11 @@ def harness(monkeypatch):
     async def fake_rate_limit(tenant_id, limit_rpm):
         return True, 1
 
-    async def fake_cache_get(prompt_text):
+    async def fake_cache_get(prompt_text, **kwargs):
         calls["cache_get"].append(prompt_text)
         return None
 
-    async def fake_cache_set(prompt_text, response):
+    async def fake_cache_set(prompt_text, response, **kwargs):
         calls["cache_set"].append((prompt_text, response))
 
     async def fake_log_request(**kwargs):

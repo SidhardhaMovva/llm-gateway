@@ -1,4 +1,4 @@
-"""Real tests for proxy_chat routing, with DB / providers / cache / audit mocked.
+"""Tests for proxy_chat routing, with DB / providers / cache / audit mocked.
 
 No network, no API keys, no Redis, no Postgres: every external dependency
 of app.proxy is monkeypatched, and the provider responses are fakes shaped
@@ -59,11 +59,11 @@ def harness(monkeypatch):
     async def fake_rate_limit(tenant_id, limit_rpm):
         return True, 1
 
-    async def fake_cache_get(prompt_text):
+    async def fake_cache_get(prompt_text, **kwargs):
         return None
 
-    async def fake_cache_set(prompt_text, response):
-        calls["cache_set"].append((prompt_text, response))
+    async def fake_cache_set(prompt_text, response, **kwargs):
+        calls["cache_set"].append((prompt_text, response, kwargs))
 
     async def fake_log_request(**kwargs):
         calls["audit"].append(kwargs)
@@ -119,7 +119,7 @@ def test_anthropic_request_is_converted_to_openai_style(harness, run):
 def test_cache_hit_short_circuits_the_provider(harness, run, monkeypatch):
     cached = {"id": "cached", "choices": [{"message": {"content": "from cache"}}]}
 
-    async def hit(prompt_text):
+    async def hit(prompt_text, **kwargs):
         return cached
 
     monkeypatch.setattr(semantic_cache, "get_cached_response", hit)
@@ -185,6 +185,12 @@ def test_provider_error_falls_back_to_fallback_model(harness, run, monkeypatch):
     assert result["choices"][0]["message"]["content"] == "Hello from fallback"
     assert [c["model"] for c in harness["openai"]] == ["gpt-4", "gpt-3.5-turbo"]
     assert harness["audit"][0]["model"] == "gpt-3.5-turbo"
+    # The fallback response is cached under the fallback model, so it
+    # can never be served to a later request for gpt-4.
+    assert harness["cache_set"][0][2] == {
+        "tenant_id": "tenant-1",
+        "model": "gpt-3.5-turbo",
+    }
 
 
 def test_provider_error_without_fallback_returns_502(harness, run, monkeypatch):

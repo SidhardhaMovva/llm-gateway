@@ -164,13 +164,18 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     tool_choice = ctx["tool_choice"]
     prompt_text = ctx["prompt_text"]
 
-    # 7. Semantic cache lookup (non-stream only). Tool requests skip the
-    # cache: a stored plain-text answer would be wrong for a request that
-    # asked the model to call a tool, and a tool-call response is not a
-    # reusable answer for the next caller.
+    # 7. Semantic cache lookup (non-stream only), scoped to this tenant
+    # and the requested model. Tool requests skip the cache: a stored
+    # plain-text answer would be wrong for a request that asked the
+    # model to call a tool, and a tool-call response is not a reusable
+    # answer for the next caller. Writes below record the model that
+    # actually ran, so a fallback response is cached under the fallback
+    # model and never served to a request for the primary model.
     cached = None
     if not tools:
-        cached = await semantic_cache.get_cached_response(prompt_text)
+        cached = await semantic_cache.get_cached_response(
+            prompt_text, tenant_id=tenant_id, model=model
+        )
     if cached is not None:
         await log_request(
             tenant_id=tenant_id,
@@ -254,7 +259,9 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 error_message=error_msg,
             )
             if prompt_text and not tools and not _response_has_tool_calls(openai_style):
-                await semantic_cache.set_cached_response(prompt_text, openai_style)
+                await semantic_cache.set_cached_response(
+                    prompt_text, openai_style, tenant_id=tenant_id, model=used_model
+                )
             return openai_style
     else:
         # OpenAI response
@@ -283,7 +290,9 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
             else:
                 resp_dict = {"id": getattr(resp, "id", ""), "object": "chat.completion", "choices": getattr(resp, "choices", []), "usage": getattr(resp, "usage", None)}
             if isinstance(resp_dict, dict) and prompt_text and not tools and not _response_has_tool_calls(resp_dict):
-                await semantic_cache.set_cached_response(prompt_text, resp_dict)
+                await semantic_cache.set_cached_response(
+                    prompt_text, resp_dict, tenant_id=tenant_id, model=used_model
+                )
             return resp_dict
 
     return resp
