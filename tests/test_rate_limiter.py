@@ -1,5 +1,5 @@
 """Real tests for per-tenant fixed-window rate limiting (fake Redis)."""
-from app.rate_limiter import check_rate_limit, get_remaining
+from app.rate_limiter import check_rate_limit, get_remaining, retry_after_seconds
 
 
 def test_requests_allowed_up_to_the_limit(fake_redis, run):
@@ -47,3 +47,27 @@ def test_get_remaining_counts_down(fake_redis, run):
 def test_get_remaining_never_goes_negative(fake_redis, run):
     fake_redis.data["llm_gateway:rate:tenant-a"] = "99"
     assert run(get_remaining("tenant-a", 5)) == 0
+
+
+def test_retry_after_reports_window_ttl(fake_redis, run):
+    run(check_rate_limit("tenant-a", 1))
+    fake_redis.ttl_values["llm_gateway:rate:tenant-a"] = 37
+    assert run(retry_after_seconds("tenant-a")) == 37
+
+
+def test_retry_after_is_zero_when_window_already_reset(fake_redis, run):
+    assert run(retry_after_seconds("tenant-a")) == 0
+
+
+def test_retry_after_heals_a_window_with_no_expiry(fake_redis, run):
+    # A counter with no expiry would never reset; retry_after sets one
+    # instead of telling the caller to wait for a reset that never comes.
+    fake_redis.data["llm_gateway:rate:tenant-a"] = "99"
+    assert run(retry_after_seconds("tenant-a")) == 60
+    assert ("llm_gateway:rate:tenant-a", 60) in fake_redis.expire_calls
+
+
+def test_retry_after_never_exceeds_the_window(fake_redis, run):
+    fake_redis.data["llm_gateway:rate:tenant-a"] = "99"
+    fake_redis.ttl_values["llm_gateway:rate:tenant-a"] = 3600
+    assert run(retry_after_seconds("tenant-a")) == 60

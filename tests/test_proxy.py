@@ -134,10 +134,15 @@ def test_rate_limit_exceeded_returns_429(harness, run, monkeypatch):
     async def limited(tenant_id, limit_rpm):
         return False, limit_rpm + 1
 
+    async def retry_after(tenant_id):
+        return 42
+
     monkeypatch.setattr(proxy, "check_rate_limit", limited)
+    monkeypatch.setattr(proxy, "retry_after_seconds", retry_after)
     with pytest.raises(HTTPException) as exc:
         run(proxy.proxy_chat(FakeRequest(), _body()))
     assert exc.value.status_code == 429
+    assert exc.value.headers == {"Retry-After": "42"}
     assert harness["openai"] == []
 
 

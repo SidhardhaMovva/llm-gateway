@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator, Optional
 from fastapi import Request, HTTPException
 
 from app.cache import semantic_cache
-from app.rate_limiter import check_rate_limit
+from app.rate_limiter import check_rate_limit, retry_after_seconds
 from app.fallback import get_fallback_model, get_provider
 from app.security.api_keys import authenticate_request
 from app.security.injection_scanner import scan_messages
@@ -57,7 +57,16 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     limit_rpm = (tenant_config or {}).get("rate_limit_rpm", 60)
     allowed, count = await check_rate_limit(tenant_id, limit_rpm)
     if not allowed:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        # Tell the caller when the window resets; without it a client
+        # can only guess, and guessing usually means retrying at once
+        # and being rejected again. The TTL read happens only on the
+        # rejection path, so allowed requests pay nothing for it.
+        retry_after = await retry_after_seconds(tenant_id)
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     # 2. Model allowlist. The check is free — the config is already
     # loaded — so a request for a model the tenant may not use is

@@ -24,7 +24,10 @@ never re-implements model behaviour.
    a provider.
 1. **Rate limit** (Redis fixed window, per tenant, default 60 rpm). Cheap
    and early, so an abusive tenant is stopped before any embedding or
-   provider call is paid for.
+   provider call is paid for. A rejection is a 429 carrying a
+   `Retry-After` header read from the window key's TTL, so a client
+   knows when the window resets instead of guessing and retrying at
+   once; the TTL is read only on the rejection path.
 2. **Model allowlist.** The requested model must be in the tenant's
    `allowed_models` list in `tenant_config`, or the request is rejected
    with 403. The check is free — the config is already loaded — so a
@@ -122,7 +125,9 @@ zero tokens, the same convention as a cache hit.
   or model and never match; they age out with the index TTL.
 - *Fixed-window rate limiting, not sliding window.* Simpler to explain
   and to test; the known weakness is a burst straddling a window
-  boundary.
+  boundary. The window key's TTL doubles as the `Retry-After` value on
+  a 429, clamped to the window length; a counter found with no expiry
+  gets one set on the spot, because it would otherwise never reset.
 - *Estimated, not exact, cost.* Prices are a hardcoded per-1K-token
   table, so cost figures are approximate and go stale when providers
   reprice. Good enough for a dashboard; not a billing source.
@@ -304,7 +309,7 @@ cache.
 
 ## Tests
 
-230 pytest tests covering the semantic cache (including tenant/model
+234 pytest tests covering the semantic cache (including tenant/model
 scoping, so a fallback or another tenant's answer never hits),
 fallback/provider routing,
 the liveness/readiness probes (503 per dependency, ping timeout and

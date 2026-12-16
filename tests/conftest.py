@@ -20,6 +20,7 @@ class FakeRedis:
     def __init__(self):
         self.data: dict[str, str] = {}
         self.expire_calls: list[tuple[str, int]] = []
+        self.ttl_values: dict[str, int] = {}
 
     async def get(self, key):
         return self.data.get(key)
@@ -38,6 +39,18 @@ class FakeRedis:
     async def expire(self, key, seconds):
         self.expire_calls.append((key, seconds))
         return True
+
+    async def ttl(self, key):
+        if key in self.ttl_values:
+            return self.ttl_values[key]
+        # Mirror Redis: -2 for a missing key, otherwise the expiry the
+        # key was last given.
+        if key not in self.data:
+            return -2
+        for k, seconds in reversed(self.expire_calls):
+            if k == key:
+                return seconds
+        return -1
 
     async def ping(self):
         return True
