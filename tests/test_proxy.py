@@ -211,6 +211,13 @@ def test_provider_error_without_fallback_returns_502(harness, run, monkeypatch):
         run(proxy.proxy_chat(FakeRequest(), _body("gpt-3.5-turbo")))
     assert exc.value.status_code == 502
     assert harness["cache_set"] == []
+    # The failure is audit-logged, so the dashboard error counts see it.
+    assert len(harness["audit"]) == 1
+    assert harness["audit"][0]["provider"] == "openai"
+    assert harness["audit"][0]["model"] == "gpt-3.5-turbo"
+    assert harness["audit"][0]["error_message"] == "provider down"
+    assert harness["audit"][0]["total_tokens"] == 0
+    assert harness["audit"][0]["cache_hit"] is False
 
 
 def test_provider_and_fallback_both_fail_returns_502(harness, run, monkeypatch):
@@ -223,6 +230,28 @@ def test_provider_and_fallback_both_fail_returns_502(harness, run, monkeypatch):
         run(proxy.proxy_chat(FakeRequest(), _body("gpt-4")))
     assert exc.value.status_code == 502
     assert [c["model"] for c in harness["openai"]] == ["gpt-4", "gpt-3.5-turbo"]
+    # One audit row for the request, naming the fallback model that was
+    # attempted last, the same convention as a fallback success.
+    assert len(harness["audit"]) == 1
+    assert harness["audit"][0]["model"] == "gpt-3.5-turbo"
+    assert harness["audit"][0]["error_message"] == "still down"
+
+
+def test_audit_failure_does_not_mask_provider_502(harness, run, monkeypatch):
+    """An audit outage must not replace the provider error with its own."""
+
+    async def always_down(**kwargs):
+        raise RuntimeError("provider down")
+
+    async def broken_log(**kwargs):
+        raise RuntimeError("audit database unavailable")
+
+    monkeypatch.setattr(openai_provider, "chat_completion", always_down)
+    monkeypatch.setattr(proxy, "log_request", broken_log)
+    with pytest.raises(HTTPException) as exc:
+        run(proxy.proxy_chat(FakeRequest(), _body("gpt-3.5-turbo")))
+    assert exc.value.status_code == 502
+    assert "provider down" in exc.value.detail
 
 
 def test_anthropic_multiple_system_messages_are_all_kept():

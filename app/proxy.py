@@ -153,6 +153,41 @@ async def _call_chat_provider(
     )
 
 
+async def _log_provider_failure(
+    tenant_id: str,
+    provider: str,
+    model: str,
+    error_message: str,
+    start: float,
+) -> None:
+    """Audit-log a request that failed at the provider, before any response.
+
+    One row per client request, recording the final outcome: when a
+    fallback was attempted, the row names the fallback model, the same
+    convention as a fallback success. Without this row the dashboard's
+    error counts only ever saw streams that died mid-response, and a
+    provider outage that failed every request outright looked like no
+    errors at all. A failure to write the row is swallowed: an audit
+    outage must not replace the provider's 502 with a different error.
+    """
+    try:
+        await log_request(
+            tenant_id=tenant_id,
+            user_id=None,
+            provider=provider,
+            model=model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            latency_ms=int((time.perf_counter() - start) * 1000),
+            cost_usd=0.0,
+            cache_hit=False,
+            error_message=error_message,
+        )
+    except Exception:
+        pass
+
+
 def _response_has_tool_calls(resp_dict: dict[str, Any]) -> bool:
     choices = resp_dict.get("choices") or []
     message = (choices[0].get("message") or {}) if choices else {}
@@ -236,12 +271,18 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 provider_name = provider
             except Exception as e2:
                 error_msg = str(e2)
+                await _log_provider_failure(
+                    tenant_id, provider, used_model, error_msg, start
+                )
                 raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
 
     if resp is None:
         # Primary provider failed and no fallback model exists for it.
         # Previously this fell through and returned (and cached) a fabricated
         # empty response as if it were a success.
+        await _log_provider_failure(
+            tenant_id, provider, used_model, error_msg or "", start
+        )
         raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
 
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -385,6 +426,7 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
     provider = get_provider(model)
     used_model = model
     error_msg = None
+    start = time.perf_counter()
 
     try:
         iterator = await _call_provider_stream(
@@ -410,6 +452,9 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
             # is not allowed to use.
             fallback_model = None
         if not fallback_model:
+            await _log_provider_failure(
+                ctx["tenant_id"], provider, used_model, error_msg, start
+            )
             raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
         used_model = fallback_model
         provider = get_provider(fallback_model)
@@ -427,6 +472,9 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
         except StopAsyncIteration:
             first = _EMPTY
         except Exception as e2:
+            await _log_provider_failure(
+                ctx["tenant_id"], provider, used_model, str(e2), start
+            )
             raise HTTPException(status_code=502, detail=f"Provider error: {e2}")
 
     if first is not _EMPTY:

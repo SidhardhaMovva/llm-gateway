@@ -186,6 +186,30 @@ def test_stream_both_providers_down_returns_502(harness, run, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         run(proxy.open_chat_stream(FakeRequest(), _body("gpt-4")))
     assert exc.value.status_code == 502
+    # A stream that never opened is audit-logged like any other provider
+    # failure, naming the fallback model attempted last.
+    assert len(harness["audit"]) == 1
+    assert harness["audit"][0]["provider"] == "openai"
+    assert harness["audit"][0]["model"] == "gpt-3.5-turbo"
+    assert harness["audit"][0]["error_message"] == "provider down"
+
+
+def test_stream_provider_down_without_fallback_is_audit_logged(
+    harness, run, monkeypatch
+):
+    async def always_down(**kwargs):
+        harness["openai"].append(kwargs)
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(openai_provider, "chat_completion", always_down)
+    with pytest.raises(HTTPException) as exc:
+        # gpt-3.5-turbo has no fallback model configured.
+        run(proxy.open_chat_stream(FakeRequest(), _body("gpt-3.5-turbo")))
+    assert exc.value.status_code == 502
+    assert len(harness["audit"]) == 1
+    assert harness["audit"][0]["model"] == "gpt-3.5-turbo"
+    assert harness["audit"][0]["error_message"] == "provider down"
+    assert harness["audit"][0]["total_tokens"] == 0
 
 
 def test_stream_failure_mid_stream_ends_with_error_event(harness, run, monkeypatch):

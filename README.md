@@ -68,7 +68,9 @@ never re-implements model behaviour.
    failure never lands a tenant on a model it is not allowed to use.
 9. **Audit + cache write.** Token counts, latency, estimated cost, and
    cache hits are written to PostgreSQL; successful responses are stored
-   in the cache.
+   in the cache. A request that fails at the provider is audit-logged
+   too, with the error and zero tokens, so the dashboard error counts
+   cover provider outages and not only streams that died mid-response.
 
 **Tool calling.** `tools` and `tool_choice` are forwarded to the
 provider in OpenAI format. For Anthropic they are converted:
@@ -173,6 +175,14 @@ zero tokens, the same convention as a cache hit.
   `UPDATE tenant_config SET daily_spend_limit_usd = 10.00 WHERE tenant_id = 'acme';`
   and clear it with `NULL`. The cap is per calendar day (server date)
   and resets automatically at midnight; there is no monthly cap.
+- *One audit row per request, final outcome only.* A request that
+  fails at the provider (including a stream that never opens) writes
+  one audit row with the error, zero tokens, and the model attempted
+  last — the fallback model when one was tried, the same convention
+  as a fallback success. Logging every attempt instead would count
+  one client request as two in the usage aggregates. A failure to
+  write that row never replaces the provider's 502 with a different
+  error: the caller still learns the provider is down.
 - *Dashboard auth is one shared admin key.* Set `GATEWAY_ADMIN_KEY`
   and every dashboard request must carry it as an `X-Admin-Key`
   header; the check runs before any database query, so a rejected
@@ -309,7 +319,7 @@ cache.
 
 ## Tests
 
-234 pytest tests covering the semantic cache (including tenant/model
+236 pytest tests covering the semantic cache (including tenant/model
 scoping, so a fallback or another tenant's answer never hits),
 fallback/provider routing,
 the liveness/readiness probes (503 per dependency, ping timeout and
@@ -324,7 +334,8 @@ caps (unit, database read, and the 402 in the pre-flight for both the
 regular and streaming paths), API-key authentication
 (hashing, bearer parsing, and the 401 paths at the proxy), dashboard
 admin-key authentication (open when unset, 401 before any query when
-set), the full proxy flow,
+set), the full proxy flow (including audit logging of provider
+failures on both paths, and an audit outage never masking the 502),
 provider response conversion, tenant scoping, tool calling (including
 Anthropic conversion and streamed tool_use), and the dashboard
 endpoints. They run with **no external services**: Redis is replaced by an in-memory
