@@ -183,3 +183,105 @@ def test_unscoped_legacy_entry_never_hits(fake_redis, run, monkeypatch):
         )
         is None
     )
+
+
+# ---------- cache failures degrade, never break the request ----------
+
+
+class _BrokenRedis:
+    """Redis stand-in whose every operation fails, as in an outage."""
+
+    async def get(self, key):
+        raise ConnectionError("redis down")
+
+    async def set(self, key, value, ex=None, **kwargs):
+        raise ConnectionError("redis down")
+
+
+def test_cache_lookup_survives_redis_failure(run, monkeypatch):
+    # A cache outage is a miss, not an error: the provider can still
+    # answer, so the lookup must not raise into the proxy.
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+
+    async def broken_get_redis():
+        return _BrokenRedis()
+
+    monkeypatch.setattr(semantic_cache, "get_redis", broken_get_redis)
+    assert (
+        run(semantic_cache.get_cached_response("hello", tenant_id="acme", model="gpt-4"))
+        is None
+    )
+
+
+def test_cache_lookup_survives_response_fetch_failure(fake_redis, run, monkeypatch):
+    # The index read succeeds and matches, but fetching the stored
+    # response fails: still a miss, so the proxy falls through to the
+    # provider instead of returning an error.
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    run(
+        semantic_cache.set_cached_response(
+            "hello world", {"id": "x"}, tenant_id="acme", model="gpt-4"
+        )
+    )
+
+    async def broken_get_json(key):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(semantic_cache, "get_json", broken_get_json)
+    assert (
+        run(
+            semantic_cache.get_cached_response(
+                "hello again", tenant_id="acme", model="gpt-4"
+            )
+        )
+        is None
+    )
+
+
+def test_cache_store_survives_redis_failure(run, monkeypatch):
+    # The store runs after the provider has answered; a Redis failure
+    # there must not turn that successful response into an error.
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+
+    async def broken_set_json(key, value, ttl_seconds=3600):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(semantic_cache, "set_json", broken_set_json)
+    # Must not raise.
+    run(
+        semantic_cache.set_cached_response(
+            "hello", {"id": "x"}, tenant_id="acme", model="gpt-4"
+        )
+    )
+
+
+def test_cache_lookup_survives_malformed_index(fake_redis, run, monkeypatch):
+    # A corrupted index (not a list, entries that are not objects, an
+    # embedding that is not numbers) reads as an empty cache instead
+    # of breaking every lookup until the index TTL expires.
+    import json
+
+    monkeypatch.setattr(semantic_cache, "get_embedding", _fake_embedding_factory())
+    for raw in (
+        json.dumps({"not": "a list"}),
+        json.dumps(["not-an-entry", 42, None]),
+        json.dumps(
+            [
+                {
+                    "response_id": "bad-1",
+                    "embedding": ["not", "numbers"],
+                    "tenant_id": "acme",
+                    "model": "gpt-4",
+                }
+            ]
+        ),
+    ):
+        fake_redis.data[semantic_cache.SEMANTIC_INDEX_KEY] = raw
+        assert (
+            run(
+                semantic_cache.get_cached_response(
+                    "hello again", tenant_id="acme", model="gpt-4"
+                )
+            )
+            is None
+        )

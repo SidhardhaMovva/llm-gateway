@@ -3,12 +3,15 @@ Semantic cache: embed prompt, cosine similarity with stored entries, return cach
 Uses OpenAI embeddings and Redis for storage.
 """
 import json
+import logging
 import uuid
 import numpy as np
 from typing import Any, Optional
 
 from app.cache.redis_client import get_redis, set_json, get_json
 from app.providers.openai_provider import get_embedding
+
+logger = logging.getLogger(__name__)
 
 # Key prefix and list key for semantic entries
 SEMANTIC_PREFIX = "llm_gateway:semantic:"
@@ -28,9 +31,13 @@ async def _get_index() -> list[dict]:
     if not raw:
         return []
     try:
-        return json.loads(raw)
+        index = json.loads(raw)
     except json.JSONDecodeError:
         return []
+    # Anything that is not a list of entries is treated as an empty
+    # cache rather than trusted; a corrupted index must not break
+    # lookups for every tenant until its TTL expires.
+    return index if isinstance(index, list) else []
 
 
 async def _set_index(entries: list[dict], max_entries: int = MAX_CACHE_ENTRIES) -> None:
@@ -53,34 +60,41 @@ async def get_cached_response(
     served to another tenant. Entries written before this scoping was
     added carry no tenant/model and therefore never match; they age out
     with the index TTL instead of being served unscoped.
+
+    The cache is an optimization, not a control, so any failure here —
+    the embedding call, Redis, or a malformed stored entry — is a miss,
+    never an error for a request the provider could still answer. That
+    is deliberately different from rate limiting, which fails closed:
+    a cache outage should cost money, not correctness or availability.
     """
     try:
         query_embedding = await get_embedding(prompt_text)
+        index = await _get_index()
+        if not index:
+            return None
+
+        best_score = 0.0
+        best_id = None
+        for entry in index:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("tenant_id") != tenant_id or entry.get("model") != model:
+                continue
+            emb = entry.get("embedding")
+            if not emb:
+                continue
+            sim = cosine_similarity(query_embedding, emb)
+            if sim >= SIMILARITY_THRESHOLD and sim > best_score:
+                best_score = sim
+                best_id = entry.get("response_id")
+
+        if best_id is None:
+            return None
+
+        return await get_json(f"{SEMANTIC_PREFIX}resp:{best_id}")
     except Exception:
+        logger.warning("Semantic cache lookup failed; treating as a miss", exc_info=True)
         return None
-
-    index = await _get_index()
-    if not index:
-        return None
-
-    best_score = 0.0
-    best_id = None
-    for entry in index:
-        if entry.get("tenant_id") != tenant_id or entry.get("model") != model:
-            continue
-        emb = entry.get("embedding")
-        if not emb:
-            continue
-        sim = cosine_similarity(query_embedding, emb)
-        if sim >= SIMILARITY_THRESHOLD and sim > best_score:
-            best_score = sim
-            best_id = entry.get("response_id")
-
-    if best_id is None:
-        return None
-
-    cached = await get_json(f"{SEMANTIC_PREFIX}resp:{best_id}")
-    return cached
 
 
 async def set_cached_response(
@@ -98,22 +112,29 @@ async def set_cached_response(
     stored on the index entry, so a later lookup can scope to them.
     Callers pass the model that ran, which on a fallback is the
     fallback model, not the one originally requested.
+
+    Best-effort like the lookup: this runs after the provider has
+    already answered and been paid for, so a Redis or embedding
+    failure here must not turn a successful response into an error.
+    The next similar request simply pays for a provider call again.
     """
     try:
         embedding = await get_embedding(prompt_text)
+
+        response_id = str(uuid.uuid4())
+        await set_json(
+            f"{SEMANTIC_PREFIX}resp:{response_id}", response, ttl_seconds=ttl_seconds
+        )
+
+        index = await _get_index()
+        index.append(
+            {
+                "response_id": response_id,
+                "embedding": embedding,
+                "tenant_id": tenant_id,
+                "model": model,
+            }
+        )
+        await _set_index(index)
     except Exception:
-        return
-
-    response_id = str(uuid.uuid4())
-    await set_json(f"{SEMANTIC_PREFIX}resp:{response_id}", response, ttl_seconds=ttl_seconds)
-
-    index = await _get_index()
-    index.append(
-        {
-            "response_id": response_id,
-            "embedding": embedding,
-            "tenant_id": tenant_id,
-            "model": model,
-        }
-    )
-    await _set_index(index)
+        logger.warning("Semantic cache store failed; response not cached", exc_info=True)

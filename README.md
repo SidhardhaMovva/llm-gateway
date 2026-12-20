@@ -58,7 +58,8 @@ never re-implements model behaviour.
    with `text-embedding-3-small` and compared by cosine similarity
    against stored prompts for the same tenant and the same model; a
    match at 0.95 or above returns the stored response without calling
-   a provider.
+   a provider. Any failure in the lookup — the embedding call, Redis,
+   or a malformed stored entry — is treated as a miss, never an error.
 8. **Provider call with fallback.** The model name picks the provider
    (`claude-*` → Anthropic, everything else → OpenAI); Anthropic
    responses are converted to OpenAI shape so clients see one format.
@@ -68,9 +69,11 @@ never re-implements model behaviour.
    failure never lands a tenant on a model it is not allowed to use.
 9. **Audit + cache write.** Token counts, latency, estimated cost, and
    cache hits are written to PostgreSQL; successful responses are stored
-   in the cache. A request that fails at the provider is audit-logged
-   too, with the error and zero tokens, so the dashboard error counts
-   cover provider outages and not only streams that died mid-response.
+   in the cache, best-effort: a failed cache write never turns a
+   successful provider response into an error. A request that fails at
+   the provider is audit-logged too, with the error and zero tokens,
+   so the dashboard error counts cover provider outages and not only
+   streams that died mid-response.
 
 **Tool calling.** `tools` and `tool_choice` are forwarded to the
 provider in OpenAI format. For Anthropic they are converted:
@@ -108,9 +111,13 @@ zero tokens, the same convention as a cache hit.
 - *Two stores on purpose.* PostgreSQL holds the audit log and daily
   usage aggregates because the dashboard needs durable relational
   queries; Redis holds the cache and rate-limit counters because they
-  are fast, ephemeral, and TTL-driven. A cache or Redis outage never
-  breaks the proxy: cache misses and embedding failures degrade to a
-  plain provider call.
+  are fast, ephemeral, and TTL-driven. The cache is an optimization,
+  not a control, so it fails open: an embedding or Redis failure on
+  lookup is a miss and degrades to a plain provider call, and a failed
+  store after a successful response is logged and skipped. Rate
+  limiting is the opposite — a control, so it fails closed, which is
+  why the readiness probe reports not-ready when Redis is down. A
+  cache outage should cost money, not correctness or availability.
 - *Similarity threshold 0.95, index capped at 500 entries.* The
   threshold is deliberately high — a wrong cached answer costs more
   than a provider call saves. The index is a linear scan, which is
@@ -236,7 +243,7 @@ llm-gateway/
 │   ├── conftest.py            # in-memory fake Redis + fixtures
 │   ├── test_admin_auth.py     # dashboard admin key: open/401 paths, DB untouched on reject
 │   ├── test_api_keys.py       # API-key auth: hashing, bearer parsing, 401 paths
-│   ├── test_cache.py          # semantic cache (tenant/model scoping) + cosine similarity + Redis helpers
+│   ├── test_cache.py          # semantic cache (tenant/model scoping, failure degradation) + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
 │   ├── test_fallback.py       # fallback mapping + provider routing
 │   ├── test_health.py         # liveness/readiness probes + dependency pings
@@ -319,8 +326,10 @@ cache.
 
 ## Tests
 
-236 pytest tests covering the semantic cache (including tenant/model
-scoping, so a fallback or another tenant's answer never hits),
+240 pytest tests covering the semantic cache (including tenant/model
+scoping, so a fallback or another tenant's answer never hits, and
+cache failures degrading to a miss or a skipped store instead of an
+error),
 fallback/provider routing,
 the liveness/readiness probes (503 per dependency, ping timeout and
 error paths),
