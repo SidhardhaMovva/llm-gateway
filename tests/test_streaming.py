@@ -229,6 +229,19 @@ def test_stream_failure_mid_stream_ends_with_error_event(harness, run, monkeypat
     assert harness["audit"][0]["error_message"] == "connection dropped"
 
 
+def test_audit_failure_does_not_break_a_finished_stream(harness, run, monkeypatch):
+    """The chunks are already with the client; an audit failure in the
+    finally block must not replace the closing [DONE] with an error."""
+
+    async def broken_log(**kwargs):
+        raise RuntimeError("audit database unavailable")
+
+    monkeypatch.setattr(proxy, "log_request", broken_log)
+    lines = run(_open_and_collect(FakeRequest(), _body("gpt-4")))
+    assert _text_from_sse(lines) == "Hello from OpenAI"
+    assert lines[-1] == "data: [DONE]\n\n"
+
+
 def test_streaming_endpoint_returns_event_stream(harness, monkeypatch):
     async def noop():
         return None

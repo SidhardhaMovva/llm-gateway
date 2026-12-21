@@ -73,7 +73,9 @@ never re-implements model behaviour.
    successful provider response into an error. A request that fails at
    the provider is audit-logged too, with the error and zero tokens,
    so the dashboard error counts cover provider outages and not only
-   streams that died mid-response.
+   streams that died mid-response. The audit write itself is
+   best-effort: if it fails, the request keeps the outcome it already
+   had instead of erroring over the record of it.
 
 **Tool calling.** `tools` and `tool_choice` are forwarded to the
 provider in OpenAI format. For Anthropic they are converted:
@@ -187,9 +189,19 @@ zero tokens, the same convention as a cache hit.
   one audit row with the error, zero tokens, and the model attempted
   last — the fallback model when one was tried, the same convention
   as a fallback success. Logging every attempt instead would count
-  one client request as two in the usage aggregates. A failure to
-  write that row never replaces the provider's 502 with a different
-  error: the caller still learns the provider is down.
+  one client request as two in the usage aggregates. The write is
+  best-effort on every path, not only the failure path: a failure to
+  write the row never replaces the provider's 502 with a different
+  error, and never discards a response the provider already produced
+  and was paid for — erroring there would make the caller retry and
+  pay for a second call to replace an answer it never received. The
+  same holds for a cache hit and for a finished stream, whose closing
+  `[DONE]` is not replaced by an audit error. A failed write is
+  logged as a warning, and the usage aggregates and daily spend
+  figure lag until writes succeed again; that is the smaller harm,
+  and a database down outright never reaches this point, because
+  authentication reads it in the pre-flight and readiness reports
+  not-ready.
 - *Dashboard auth is one shared admin key.* Set `GATEWAY_ADMIN_KEY`
   and every dashboard request must carry it as an `X-Admin-Key`
   header; the check runs before any database query, so a rejected
@@ -326,7 +338,7 @@ cache.
 
 ## Tests
 
-240 pytest tests covering the semantic cache (including tenant/model
+243 pytest tests covering the semantic cache (including tenant/model
 scoping, so a fallback or another tenant's answer never hits, and
 cache failures degrading to a miss or a skipped store instead of an
 error),
@@ -344,7 +356,9 @@ regular and streaming paths), API-key authentication
 (hashing, bearer parsing, and the 401 paths at the proxy), dashboard
 admin-key authentication (open when unset, 401 before any query when
 set), the full proxy flow (including audit logging of provider
-failures on both paths, and an audit outage never masking the 502),
+failures on both paths, and an audit outage never masking the 502,
+discarding a paid response or a cache hit, or breaking a finished
+stream),
 provider response conversion, tenant scoping, tool calling (including
 Anthropic conversion and streamed tool_use), and the dashboard
 endpoints. They run with **no external services**: Redis is replaced by an in-memory

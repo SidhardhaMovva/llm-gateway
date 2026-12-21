@@ -2,6 +2,7 @@
 Core proxy logic: auth, rate limit, cache, route to provider, audit.
 """
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
@@ -18,6 +19,8 @@ from app.security.prompt_isolation import apply_system_prompt_isolation
 from app.observability.audit_logger import log_request
 from app.observability.usage_tracker import check_spend_cap
 from app.providers import openai_provider, anthropic_provider
+
+logger = logging.getLogger(__name__)
 
 
 def _prompt_from_messages(messages: list[dict]) -> str:
@@ -153,6 +156,27 @@ async def _call_chat_provider(
     )
 
 
+async def _log_request_best_effort(**kwargs: Any) -> None:
+    """Write the audit row without letting a failure change the outcome.
+
+    By the time this runs the request's outcome is already decided: the
+    provider has answered (and been paid for), the cache has a response,
+    the stream has been sent, or the provider has failed. Turning any
+    of those into an error because the audit write failed would make
+    the caller retry work that already happened, paying for a second
+    provider call to replace a response it never received. A failed
+    write is logged as a warning instead; the usage aggregates and the
+    daily spend figure lag until writes succeed again, which is the
+    smaller harm. A database that is down outright never gets this
+    far, because authentication reads it in the pre-flight and the
+    readiness probe reports not-ready.
+    """
+    try:
+        await log_request(**kwargs)
+    except Exception:
+        logger.warning("Audit log write failed; request outcome unchanged", exc_info=True)
+
+
 async def _log_provider_failure(
     tenant_id: str,
     provider: str,
@@ -170,22 +194,19 @@ async def _log_provider_failure(
     errors at all. A failure to write the row is swallowed: an audit
     outage must not replace the provider's 502 with a different error.
     """
-    try:
-        await log_request(
-            tenant_id=tenant_id,
-            user_id=None,
-            provider=provider,
-            model=model,
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            latency_ms=int((time.perf_counter() - start) * 1000),
-            cost_usd=0.0,
-            cache_hit=False,
-            error_message=error_message,
-        )
-    except Exception:
-        pass
+    await _log_request_best_effort(
+        tenant_id=tenant_id,
+        user_id=None,
+        provider=provider,
+        model=model,
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+        latency_ms=int((time.perf_counter() - start) * 1000),
+        cost_usd=0.0,
+        cache_hit=False,
+        error_message=error_message,
+    )
 
 
 def _response_has_tool_calls(resp_dict: dict[str, Any]) -> bool:
@@ -221,7 +242,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
             prompt_text, tenant_id=tenant_id, model=model
         )
     if cached is not None:
-        await log_request(
+        await _log_request_best_effort(
             tenant_id=tenant_id,
             user_id=None,
             provider="cache",
@@ -295,7 +316,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         completion_tokens = usage.get("completion_tokens", 0)
         cost = anthropic_provider.estimate_cost_anthropic(used_model, prompt_tokens, completion_tokens)
         if not stream:
-            await log_request(
+            await _log_request_best_effort(
                 tenant_id=tenant_id,
                 user_id=None,
                 provider=provider_name,
@@ -320,7 +341,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
         cost = openai_provider.estimate_cost_openai(used_model, prompt_tokens, completion_tokens)
         if not stream:
-            await log_request(
+            await _log_request_best_effort(
                 tenant_id=tenant_id,
                 user_id=None,
                 provider=provider_name,
@@ -554,7 +575,7 @@ async def stream_chat_response(session: StreamSession) -> AsyncIterator[str]:
             cost = openai_provider.estimate_cost_openai(
                 session.used_model, prompt_tokens, completion_tokens
             )
-        await log_request(
+        await _log_request_best_effort(
             tenant_id=session.tenant_id,
             user_id=None,
             provider=session.provider,

@@ -254,6 +254,36 @@ def test_audit_failure_does_not_mask_provider_502(harness, run, monkeypatch):
     assert "provider down" in exc.value.detail
 
 
+def test_audit_failure_does_not_discard_a_paid_response(harness, run, monkeypatch):
+    """The provider already answered and was paid for; failing the
+    request over the audit write would make the caller retry and pay
+    for a second call. The response (and its cache store) still go out."""
+
+    async def broken_log(**kwargs):
+        raise RuntimeError("audit database unavailable")
+
+    monkeypatch.setattr(proxy, "log_request", broken_log)
+    result = run(proxy.proxy_chat(FakeRequest(), _body("gpt-4")))
+    assert result["choices"][0]["message"]["content"] == "Hello from OpenAI"
+    assert len(harness["cache_set"]) == 1
+
+
+def test_audit_failure_does_not_discard_a_cache_hit(harness, run, monkeypatch):
+    cached = {"id": "cached", "choices": [{"message": {"content": "from cache"}}]}
+
+    async def hit(prompt_text, **kwargs):
+        return cached
+
+    async def broken_log(**kwargs):
+        raise RuntimeError("audit database unavailable")
+
+    monkeypatch.setattr(semantic_cache, "get_cached_response", hit)
+    monkeypatch.setattr(proxy, "log_request", broken_log)
+    result = run(proxy.proxy_chat(FakeRequest(), _body()))
+    assert result == cached
+    assert harness["openai"] == [] and harness["anthropic"] == []
+
+
 def test_anthropic_multiple_system_messages_are_all_kept():
     # Regression test for _messages_to_anthropic dropping earlier system
     # messages. Tested via the public conversion the provider performs.
