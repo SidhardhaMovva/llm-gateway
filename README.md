@@ -11,7 +11,15 @@ calls: cost control, safety checks, reliability, and a record of what was
 spent. The proxy itself stays thin — it routes, checks, and records; it
 never re-implements model behaviour.
 
-**Request pipeline.** Every chat request runs the same steps, in this order:
+**Request pipeline.** Every chat request runs the same steps, in this order.
+Before any of them, the request body is validated at the API boundary
+(non-blank model, at least one message, only the roles the gateway can
+route, content or tool calls on every message, temperature within 0-2,
+positive `max_tokens`, and `tool_choice` only alongside tools): a
+malformed request is rejected with 422 before authentication, so it
+consumes no rate-limit budget, triggers no fallback attempt, and writes
+no audit row, instead of failing at the provider where it would look
+like a provider outage.
 
 0. **Authenticate** (per-tenant API key). A caller sends
    `Authorization: Bearer <key>`; the key identifies the tenant, so a
@@ -265,6 +273,7 @@ llm-gateway/
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
 │   ├── test_rate_limiter.py
+│   ├── test_schemas.py        # request validation at the API boundary, 422 before the handler
 │   ├── test_spend_cap.py    # daily spend cap: unit, DB read, pre-flight 402
 │   ├── test_streaming.py      # SSE streaming + fallback before first chunk
 │   ├── test_tenant_scoping.py # tool permissions + system prompt isolation
@@ -338,7 +347,9 @@ cache.
 
 ## Tests
 
-243 pytest tests covering the semantic cache (including tenant/model
+259 pytest tests covering request validation at the API boundary
+(malformed bodies rejected with 422 before authentication, rate
+limiting, or any provider call), the semantic cache (including tenant/model
 scoping, so a fallback or another tenant's answer never hits, and
 cache failures degrading to a miss or a skipped store instead of an
 error),

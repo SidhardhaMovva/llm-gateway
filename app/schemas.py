@@ -2,12 +2,16 @@
 Pydantic models for proxy requests, responses, and tenant config.
 OpenAI-compatible chat completion request/response for proxy passthrough.
 """
-from typing import Any, Optional
-from pydantic import BaseModel, Field
+from typing import Annotated, Any, Literal, Optional
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 
 class ChatMessage(BaseModel):
-    role: str  # system, user, assistant, tool
+    # Only the roles the gateway can route to both providers. Anything
+    # else used to pass through untouched and fail at the provider,
+    # where it was indistinguishable from a provider outage and even
+    # triggered a fallback attempt on a request that could never work.
+    role: Literal["system", "user", "assistant", "tool"]
     content: Optional[str] = None
     name: Optional[str] = None
     # Present on assistant messages that requested tool calls, and on tool
@@ -16,16 +20,62 @@ class ChatMessage(BaseModel):
     tool_calls: Optional[list[dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _content_or_tool_calls(self) -> "ChatMessage":
+        # An assistant turn may carry tool calls instead of text; every
+        # other role is its content, so a missing content is a malformed
+        # request, not an empty message for the provider to reject.
+        if self.role == "assistant":
+            if self.content is None and not self.tool_calls:
+                raise ValueError(
+                    "assistant message needs content or tool_calls"
+                )
+        elif self.content is None:
+            raise ValueError(f"{self.role} message needs content")
+        return self
+
 
 class ChatRequest(BaseModel):
-    """OpenAI-compatible chat completion request (subset we proxy)."""
-    model: str = "gpt-4"
-    messages: list[ChatMessage]
+    """OpenAI-compatible chat completion request (subset we proxy).
+
+    Validation lives here, at the API boundary, so a malformed request
+    is rejected with 422 before authentication, rate limiting, or any
+    provider call: it consumes no rate-limit budget, triggers no
+    fallback attempt, and writes no audit row. The ranges are the
+    intersection the gateway can honour — temperature follows the
+    OpenAI 0-2 range, and a provider with a narrower range still
+    rejects values outside its own.
+    """
+
+    model: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1)
+    ] = "gpt-4"
+    messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
-    temperature: Optional[float] = None
-    max_tokens: Optional[int] = None
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: Optional[int] = Field(default=None, gt=0)
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[str | dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _tools_and_tool_choice_agree(self) -> "ChatRequest":
+        # An empty tools list means no tools; normalize it so the cache
+        # check and both providers see the same thing instead of one
+        # path treating [] as "tools requested" and another as none.
+        if self.tools is not None and len(self.tools) == 0:
+            self.tools = None
+        if self.tool_choice is not None and not self.tools:
+            raise ValueError("tool_choice requires tools")
+        if isinstance(self.tool_choice, str) and self.tool_choice not in (
+            "auto",
+            "none",
+            "required",
+        ):
+            raise ValueError(
+                "tool_choice must be 'auto', 'none', 'required', "
+                "or a named-function object"
+            )
+        return self
 
 
 class ChatChoice(BaseModel):
