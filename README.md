@@ -226,6 +226,21 @@ zero tokens, the same convention as a cache hit.
   limiting reads Redis), so either one down means chat requests would
   fail and traffic should go elsewhere. The response carries no error
   detail, which could otherwise leak connection strings.
+- *Errors on the /v1 surface use the OpenAI shape.* Clients code
+  against the gateway as an OpenAI-compatible endpoint, so they parse
+  failures as `{"error": {"message", "type", "code", "param"}}`, not
+  FastAPI's default `{"detail": ...}` — with the default body, every
+  rejection the gateway raises itself (bad key, rate limit,
+  disallowed model, spend cap, provider failure) would reach such a
+  client as an empty error. Each status maps to a type and code a
+  client can branch on (`429` → `rate_limit_error` /
+  `rate_limit_exceeded`, keeping its `Retry-After` header; `502` →
+  `api_error` / `provider_error`), a validation failure names the
+  offending field as `param`, and an unhandled error returns a plain
+  500 in the same shape with the exception text kept in the log, where
+  a connection string cannot leak to the caller. The dashboard and
+  health routes are the gateway's own interface, not an OpenAI one,
+  so they keep the default body.
 
 **Limitations.** The injection scanner is a pattern list, not a
 classifier, and will miss novel phrasings.
@@ -254,6 +269,7 @@ llm-gateway/
 │   │   ├── usage_tracker.py   # daily spend cap + cost tracking helpers
 │   │   └── dashboard.py
 │   ├── rate_limiter.py
+│   ├── errors.py            # OpenAI-shaped error body for the /v1 surface
 │   ├── fallback.py
 │   ├── schemas.py
 │   └── db.py
@@ -265,6 +281,7 @@ llm-gateway/
 │   ├── test_api_keys.py       # API-key auth: hashing, bearer parsing, 401 paths
 │   ├── test_cache.py          # semantic cache (tenant/model scoping, failure degradation) + cosine similarity + Redis helpers
 │   ├── test_dashboard.py      # dashboard endpoints with a fake pool
+│   ├── test_error_format.py   # OpenAI-shaped /v1 errors, dashboard body unchanged
 │   ├── test_fallback.py       # fallback mapping + provider routing
 │   ├── test_health.py         # liveness/readiness probes + dependency pings
 │   ├── test_injection_scanner.py
@@ -347,7 +364,11 @@ cache.
 
 ## Tests
 
-259 pytest tests covering request validation at the API boundary
+266 pytest tests covering the OpenAI-shaped error body on the /v1
+surface (validation failures naming the offending field, 404/405 and
+unhandled errors in the same shape with nothing leaked, Retry-After
+preserved on a 429, and the dashboard keeping its default body),
+request validation at the API boundary
 (malformed bodies rejected with 422 before authentication, rate
 limiting, or any provider call), the semantic cache (including tenant/model
 scoping, so a fallback or another tenant's answer never hits, and

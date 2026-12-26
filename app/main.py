@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.errors import register_error_handlers
 from app.proxy import proxy_chat, open_chat_stream, stream_chat_response
 from app.observability.dashboard import router as dashboard_router
 from app.db import init_db, close_db, ping_db
@@ -34,6 +35,10 @@ app = FastAPI(
 )
 
 app.include_router(dashboard_router)
+
+# /v1 errors use the OpenAI error shape clients parse; the dashboard
+# and health routes keep FastAPI's default body. See app/errors.py.
+register_error_handlers(app)
 
 
 @app.get("/health")
