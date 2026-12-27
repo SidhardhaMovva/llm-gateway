@@ -4,11 +4,13 @@ FastAPI app: proxy endpoint + dashboard routes.
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.errors import register_error_handlers
+from app.model_catalog import get_model_for_tenant, list_models_for_tenant
 from app.proxy import proxy_chat, open_chat_stream, stream_chat_response
+from app.security.api_keys import authenticate_request
 from app.observability.dashboard import router as dashboard_router
 from app.db import init_db, close_db, ping_db
 from app.cache.redis_client import close_redis, get_redis, ping_redis
@@ -86,6 +88,32 @@ async def chat_completions(request: Request, body: ChatRequest):
     return await proxy_chat(request, body.model_dump())
 
 
+@app.get("/v1/models")
+async def list_models(request: Request):
+    """Models the calling tenant may use, in OpenAI list shape.
+
+    Authenticated exactly like the chat endpoint, so a tenant's
+    allowlist is never public and a keyed tenant cannot be listed on
+    the header alone. No rate limit, spend check, or audit row: this
+    reads the tenant's own config and spends nothing at a provider,
+    so there is no budget to protect and no usage to record.
+    """
+    auth = await authenticate_request(request)
+    return {"object": "list", "data": list_models_for_tenant(auth.config)}
+
+
+@app.get("/v1/models/{model_id}")
+async def retrieve_model(request: Request, model_id: str):
+    """One model the calling tenant may use, or a 404 in OpenAI shape."""
+    auth = await authenticate_request(request)
+    entry = get_model_for_tenant(auth.config, model_id)
+    if entry is None:
+        raise HTTPException(
+            status_code=404, detail=f"The model '{model_id}' does not exist"
+        )
+    return entry
+
+
 @app.get("/")
 async def root():
     return {
@@ -94,5 +122,6 @@ async def root():
         "health": "/health",
         "ready": "/health/ready",
         "chat": "POST /v1/chat/completions",
+        "models": "GET /v1/models",
         "dashboard": "/dashboard/usage | /dashboard/latency | /dashboard/cache | /dashboard/errors",
     }

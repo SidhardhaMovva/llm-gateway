@@ -241,6 +241,23 @@ zero tokens, the same convention as a cache hit.
   a connection string cannot leak to the caller. The dashboard and
   health routes are the gateway's own interface, not an OpenAI one,
   so they keep the default body.
+- *The model list answers for the calling tenant.* OpenAI-compatible
+  clients ask `GET /v1/models` what they may call before calling it,
+  so a tenant with an `allowed_models` list sees exactly that list
+  (an empty list sees none), and only an unrestricted tenant sees
+  the gateway's known catalog. Advertising a model the allowlist
+  would reject with 403 would just move the failure to the first
+  chat request. The catalog is derived from the providers' cost
+  tables rather than a second hand-maintained list, so pricing a
+  model lists it and the two cannot drift apart. Both model
+  endpoints authenticate exactly like chat, so an allowlist is never
+  public, but they take no rate-limit budget and write no audit
+  row: they read the tenant's own config and spend nothing at a
+  provider. `GET /v1/models/{id}` returns a model the tenant may
+  call — including a dated variant of a listed family — and a 404
+  in the OpenAI shape for anything else. Entries carry `created: 0`
+  because the gateway does not track provider release dates and an
+  invented timestamp would be worse than a placeholder.
 
 **Limitations.** The injection scanner is a pattern list, not a
 classifier, and will miss novel phrasings.
@@ -270,6 +287,7 @@ llm-gateway/
 │   │   └── dashboard.py
 │   ├── rate_limiter.py
 │   ├── errors.py            # OpenAI-shaped error body for the /v1 surface
+│   ├── model_catalog.py     # tenant-scoped model list for GET /v1/models
 │   ├── fallback.py
 │   ├── schemas.py
 │   └── db.py
@@ -286,6 +304,7 @@ llm-gateway/
 │   ├── test_health.py         # liveness/readiness probes + dependency pings
 │   ├── test_injection_scanner.py
 │   ├── test_max_tokens_limit.py  # per-tenant max_tokens cap: 403 over the limit, limit applied when omitted
+│   ├── test_models.py        # tenant-scoped model list/retrieve, auth, shaped 404
 │   ├── test_model_allowlist.py  # allowlist: matching, 403 in pre-flight, fallback gating
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
@@ -351,6 +370,7 @@ database query runs. `/health` and `/` stay public either way.
 3. API: http://localhost:8000  
    - Docs: http://localhost:8000/docs  
    - Chat: `POST /v1/chat/completions` (OpenAI-compatible body; use header `X-Tenant-ID` for tenant, or `Authorization: Bearer <key>` for a tenant with a key set).  
+   - Models: `GET /v1/models` and `GET /v1/models/{id}` (same authentication as chat; a tenant with an `allowed_models` list sees exactly that list, an unrestricted tenant sees the known catalog)  
    - Dashboard: `GET /dashboard/usage`, `/dashboard/latency`, `/dashboard/cache`, `/dashboard/errors` (send `X-Admin-Key` when `GATEWAY_ADMIN_KEY` is set)  
    - Probes: `GET /health` (liveness), `GET /health/ready` (readiness: 503 until PostgreSQL and Redis both answer)
 
@@ -364,7 +384,10 @@ cache.
 
 ## Tests
 
-266 pytest tests covering the OpenAI-shaped error body on the /v1
+277 pytest tests covering the tenant-scoped model list (allowlist
+exactly as stored, known catalog when unrestricted, dated-variant
+retrieve, shaped 404, authentication on both endpoints), the
+OpenAI-shaped error body on the /v1
 surface (validation failures naming the offending field, 404/405 and
 unhandled errors in the same shape with nothing leaked, Retry-After
 preserved on a 429, and the dashboard keeping its default body),
