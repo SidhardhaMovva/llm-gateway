@@ -163,6 +163,8 @@ async def chat_completion(
     timeout: float = 60.0,
     tools: Optional[list[dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
+    top_p: Optional[float] = None,
+    stop: Optional[list[str]] = None,
 ) -> Any:
     client = get_client()
     system, anthropic_messages = _messages_to_anthropic(messages)
@@ -176,6 +178,11 @@ async def chat_completion(
     }
     if temperature is not None:
         kwargs["temperature"] = temperature
+    if top_p is not None:
+        kwargs["top_p"] = top_p
+    if stop is not None:
+        # Anthropic names the same control stop_sequences.
+        kwargs["stop_sequences"] = stop
     anthropic_tools = openai_tools_to_anthropic(tools)
     if anthropic_tools is not None:
         kwargs["tools"] = anthropic_tools

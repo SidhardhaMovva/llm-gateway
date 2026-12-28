@@ -62,7 +62,8 @@ like a provider outage.
    allowed them, and the tenant's system prompt override is merged in
    front of the caller's system messages, so one tenant's instructions
    can never leak into another tenant's request.
-7. **Semantic cache lookup** (non-streaming only). The prompt is embedded
+7. **Semantic cache lookup** (non-streaming only, and only for requests
+   with no explicit `temperature`, `top_p`, or `stop`). The prompt is embedded
    with `text-embedding-3-small` and compared by cosine similarity
    against stored prompts for the same tenant and the same model; a
    match at 0.95 or above returns the stored response without calling
@@ -142,6 +143,17 @@ zero tokens, the same convention as a cache hit.
   the right trade: serving the wrong model's answer is a correctness
   bug, not a saving. Entries written before scoping carry no tenant
   or model and never match; they age out with the index TTL.
+- *Sampling controls are forwarded, and they bypass the cache.*
+  `temperature`, `top_p`, and `stop` reach the provider (`stop` becomes
+  Anthropic's `stop_sequences`; a single string is normalized to a
+  one-item list at the boundary, at most four sequences). A request
+  that sets any of them skips the semantic cache in both directions:
+  the stored answer was produced under the provider defaults, so
+  serving it would ignore the caller's sampling and could return text
+  past a stop sequence, and storing a stopped or re-sampled answer
+  would hand it to a later default caller. The cost is hit rate on
+  tuned requests; the alternative is silently not honouring the
+  controls, which is how they behaved before they were wired through.
 - *Fixed-window rate limiting, not sliding window.* Simpler to explain
   and to test; the known weakness is a burst straddling a window
   boundary. The window key's TTL doubles as the `Retry-After` value on
@@ -309,6 +321,7 @@ llm-gateway/
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
 │   ├── test_rate_limiter.py
+│   ├── test_sampling_params.py  # top_p/stop forwarding, validation, cache bypass
 │   ├── test_schemas.py        # request validation at the API boundary, 422 before the handler
 │   ├── test_spend_cap.py    # daily spend cap: unit, DB read, pre-flight 402
 │   ├── test_streaming.py      # SSE streaming + fallback before first chunk
@@ -384,7 +397,9 @@ cache.
 
 ## Tests
 
-277 pytest tests covering the tenant-scoped model list (allowlist
+292 pytest tests covering sampling controls (`top_p`/`stop` validation
+and normalization, forwarding to both providers, and the cache bypass
+for explicit sampling), the tenant-scoped model list (allowlist
 exactly as stored, known catalog when unrestricted, dated-variant
 retrieve, shaped 404, authentication on both endpoints), the
 OpenAI-shaped error body on the /v1

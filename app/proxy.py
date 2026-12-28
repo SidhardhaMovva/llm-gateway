@@ -52,6 +52,8 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     messages = body.get("messages", [])
     model = body.get("model", "gpt-4")
     temperature = body.get("temperature")
+    top_p = body.get("top_p")
+    stop = body.get("stop")
     max_tokens = body.get("max_tokens")
     tools = body.get("tools")
     tool_choice = body.get("tool_choice")
@@ -115,6 +117,8 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
         "messages": messages,
         "model": model,
         "temperature": temperature,
+        "top_p": top_p,
+        "stop": stop,
         "max_tokens": max_tokens,
         "tools": tools,
         "tool_choice": tool_choice,
@@ -131,6 +135,8 @@ async def _call_chat_provider(
     max_tokens: Optional[int],
     tools: Optional[list[dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
+    top_p: Optional[float] = None,
+    stop: Optional[list[str]] = None,
 ) -> Any:
     """Call one provider's chat completion (non-streaming or streaming)."""
     if provider == "openai":
@@ -143,6 +149,8 @@ async def _call_chat_provider(
             timeout=60.0,
             tools=tools,
             tool_choice=tool_choice,
+            top_p=top_p,
+            stop=stop,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -153,6 +161,8 @@ async def _call_chat_provider(
         timeout=60.0,
         tools=tools,
         tool_choice=tool_choice,
+        top_p=top_p,
+        stop=stop,
     )
 
 
@@ -224,6 +234,8 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     messages = ctx["messages"]
     model = ctx["model"]
     temperature = ctx["temperature"]
+    top_p = ctx["top_p"]
+    stop = ctx["stop"]
     max_tokens = ctx["max_tokens"]
     tools = ctx["tools"]
     tool_choice = ctx["tool_choice"]
@@ -236,8 +248,14 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     # answer for the next caller. Writes below record the model that
     # actually ran, so a fallback response is cached under the fallback
     # model and never served to a request for the primary model.
+    # Explicit sampling or stopping controls also skip the cache, both
+    # ways: the stored answer was produced under the provider defaults,
+    # so serving it would ignore the caller's temperature/top_p and
+    # could return text past a stop sequence; storing this answer would
+    # hand a stopped or re-sampled response to a default caller.
+    cacheable = not tools and temperature is None and top_p is None and not stop
     cached = None
-    if not tools:
+    if cacheable:
         cached = await semantic_cache.get_cached_response(
             prompt_text, tenant_id=tenant_id, model=model
         )
@@ -264,7 +282,8 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
 
     try:
         resp = await _call_chat_provider(
-            provider, model, messages, stream, temperature, max_tokens, tools, tool_choice
+            provider, model, messages, stream, temperature, max_tokens, tools, tool_choice,
+            top_p=top_p, stop=stop,
         )
     except Exception as e:
         error_msg = str(e)
@@ -287,6 +306,8 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                     max_tokens,
                     tools,
                     tool_choice,
+                    top_p=top_p,
+                    stop=stop,
                 )
                 error_msg = None
                 provider_name = provider
@@ -329,7 +350,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 cache_hit=False,
                 error_message=error_msg,
             )
-            if prompt_text and not tools and not _response_has_tool_calls(openai_style):
+            if prompt_text and cacheable and not _response_has_tool_calls(openai_style):
                 await semantic_cache.set_cached_response(
                     prompt_text, openai_style, tenant_id=tenant_id, model=used_model
                 )
@@ -360,7 +381,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                 resp_dict = resp.dict()
             else:
                 resp_dict = {"id": getattr(resp, "id", ""), "object": "chat.completion", "choices": getattr(resp, "choices", []), "usage": getattr(resp, "usage", None)}
-            if isinstance(resp_dict, dict) and prompt_text and not tools and not _response_has_tool_calls(resp_dict):
+            if isinstance(resp_dict, dict) and prompt_text and cacheable and not _response_has_tool_calls(resp_dict):
                 await semantic_cache.set_cached_response(
                     prompt_text, resp_dict, tenant_id=tenant_id, model=used_model
                 )
@@ -404,6 +425,8 @@ async def _call_provider_stream(
     max_tokens: Optional[int],
     tools: Optional[list[dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
+    top_p: Optional[float] = None,
+    stop: Optional[list[str]] = None,
 ) -> AsyncIterator[Any]:
     if provider == "openai":
         return await openai_provider.chat_completion(
@@ -415,6 +438,8 @@ async def _call_provider_stream(
             timeout=60.0,
             tools=tools,
             tool_choice=tool_choice,
+            top_p=top_p,
+            stop=stop,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -425,6 +450,8 @@ async def _call_provider_stream(
         timeout=60.0,
         tools=tools,
         tool_choice=tool_choice,
+        top_p=top_p,
+        stop=stop,
     )
 
 
@@ -458,6 +485,8 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
             ctx["max_tokens"],
             ctx["tools"],
             ctx["tool_choice"],
+            top_p=ctx["top_p"],
+            stop=ctx["stop"],
         )
         first = await iterator.__anext__()
     except StopAsyncIteration:
@@ -488,6 +517,8 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
                 ctx["max_tokens"],
                 ctx["tools"],
                 ctx["tool_choice"],
+                top_p=ctx["top_p"],
+                stop=ctx["stop"],
             )
             first = await iterator.__anext__()
         except StopAsyncIteration:

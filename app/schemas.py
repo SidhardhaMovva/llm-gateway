@@ -53,9 +53,32 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    # Sampling and stopping controls an OpenAI-compatible client sends
+    # routinely. They used to be silently dropped at this boundary, so a
+    # caller asking for nucleus sampling or a stop sequence got the
+    # provider default with no signal anything was ignored.
+    top_p: Optional[float] = Field(default=None, gt=0.0, le=1.0)
+    stop: Optional[str | list[str]] = None
     max_tokens: Optional[int] = Field(default=None, gt=0)
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[str | dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _normalize_stop(self) -> "ChatRequest":
+        # One internal shape: a list of sequences, or None. OpenAI
+        # accepts a string or a list of up to four; Anthropic takes a
+        # list. Normalizing here means the proxy and both providers
+        # never have to guess which form arrived.
+        if isinstance(self.stop, str):
+            self.stop = [self.stop] if self.stop else None
+        elif self.stop is not None:
+            if len(self.stop) == 0:
+                self.stop = None
+            elif len(self.stop) > 4:
+                raise ValueError("stop accepts at most 4 sequences")
+            elif any(not sequence for sequence in self.stop):
+                raise ValueError("stop sequences must not be empty")
+        return self
 
     @model_validator(mode="after")
     def _tools_and_tool_choice_agree(self) -> "ChatRequest":
