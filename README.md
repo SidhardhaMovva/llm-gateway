@@ -76,8 +76,9 @@ like a provider outage.
    model from a fixed map (e.g. `gpt-4` → `gpt-3.5-turbo`), but only
    when that fallback model is also in the tenant's allowlist — a
    failure never lands a tenant on a model it is not allowed to use.
-9. **Audit + cache write.** Token counts, latency, estimated cost, and
-   cache hits are written to PostgreSQL; successful responses are stored
+9. **Audit + cache write.** Token counts, latency, estimated cost,
+   cache hits, and the caller's end-user identifier (`user` in the
+   request body) are written to PostgreSQL; successful responses are stored
    in the cache, best-effort: a failed cache write never turns a
    successful provider response into an error. A request that fails at
    the provider is audit-logged too, with the error and zero tokens,
@@ -222,6 +223,18 @@ zero tokens, the same convention as a cache hit.
   and a database down outright never reaches this point, because
   authentication reads it in the pre-flight and readiness reports
   not-ready.
+- *The end-user identifier is recorded, not trusted.* A caller may
+  send OpenAI's `user` field naming its own end user; the gateway
+  forwards it to the provider (`user` on OpenAI, `metadata.user_id`
+  on Anthropic) and writes it to the audit row's `user_id` column on
+  every path — provider success, cache hit, provider failure, and
+  finished stream — so a tenant can attribute usage and errors to
+  its own users. It scopes nothing: tenant isolation and the cache
+  stay keyed by tenant, because the identifier is caller-supplied
+  and only as trustworthy as the tenant itself. A blank value means
+  unset, and one longer than the audit column (255 characters) is
+  rejected with 422 at the boundary rather than failing the audit
+  write after a paid provider call.
 - *Dashboard auth is one shared admin key.* Set `GATEWAY_ADMIN_KEY`
   and every dashboard request must carry it as an `X-Admin-Key`
   header; the check runs before any database query, so a rejected
@@ -326,7 +339,8 @@ llm-gateway/
 │   ├── test_spend_cap.py    # daily spend cap: unit, DB read, pre-flight 402
 │   ├── test_streaming.py      # SSE streaming + fallback before first chunk
 │   ├── test_tenant_scoping.py # tool permissions + system prompt isolation
-│   └── test_tools.py          # tool calling: conversion, forwarding, cache rules, streaming tool_use
+│   ├── test_tools.py          # tool calling: conversion, forwarding, cache rules, streaming tool_use
+│   └── test_user_id.py        # end-user identifier: validation, provider forwarding, audit rows
 ├── .env.example
 ├── Dockerfile
 ├── docker-compose.yml
@@ -397,7 +411,9 @@ cache.
 
 ## Tests
 
-292 pytest tests covering sampling controls (`top_p`/`stop` validation
+303 pytest tests covering the end-user identifier (`user` validation
+and normalization, forwarding to both providers, and the audit row on
+the success, cache-hit, failure, and streaming paths), sampling controls (`top_p`/`stop` validation
 and normalization, forwarding to both providers, and the cache bypass
 for explicit sampling), the tenant-scoped model list (allowlist
 exactly as stored, known catalog when unrestricted, dated-variant

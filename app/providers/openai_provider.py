@@ -51,6 +51,7 @@ async def chat_completion(
     tool_choice: Optional[Any] = None,
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
+    user: Optional[str] = None,
 ) -> dict[str, Any] | AsyncIterator[Any]:
     client = get_client()
     kwargs: dict[str, Any] = {
@@ -71,6 +72,8 @@ async def chat_completion(
         kwargs["top_p"] = top_p
     if stop is not None:
         kwargs["stop"] = stop
+    if user is not None:
+        kwargs["user"] = user
 
     start = time.perf_counter()
     if stream:

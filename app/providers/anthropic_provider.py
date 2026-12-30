@@ -165,6 +165,7 @@ async def chat_completion(
     tool_choice: Optional[Any] = None,
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
+    user: Optional[str] = None,
 ) -> Any:
     client = get_client()
     system, anthropic_messages = _messages_to_anthropic(messages)
@@ -183,6 +184,9 @@ async def chat_completion(
     if stop is not None:
         # Anthropic names the same control stop_sequences.
         kwargs["stop_sequences"] = stop
+    if user is not None:
+        # Anthropic carries the end-user identifier as metadata.
+        kwargs["metadata"] = {"user_id": user}
     anthropic_tools = openai_tools_to_anthropic(tools)
     if anthropic_tools is not None:
         kwargs["tools"] = anthropic_tools

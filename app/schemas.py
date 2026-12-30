@@ -62,6 +62,22 @@ class ChatRequest(BaseModel):
     max_tokens: Optional[int] = Field(default=None, gt=0)
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[str | dict[str, Any]] = None
+    # OpenAI's end-user identifier. It used to be dropped at this
+    # boundary, so the audit log's user_id column was always NULL and
+    # a tenant could not tell which of its own users drove usage.
+    # Capped at the audit column's width so an over-long identifier
+    # is a 422 here, not a failed audit write after a paid call.
+    user: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)]
+    ] = None
+
+    @model_validator(mode="after")
+    def _blank_user_means_no_user(self) -> "ChatRequest":
+        # An empty identifier identifies nobody; normalize it to None
+        # so providers and the audit log see one shape for "unset".
+        if self.user is not None and not self.user:
+            self.user = None
+        return self
 
     @model_validator(mode="after")
     def _normalize_stop(self) -> "ChatRequest":

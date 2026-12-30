@@ -57,6 +57,11 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     max_tokens = body.get("max_tokens")
     tools = body.get("tools")
     tool_choice = body.get("tool_choice")
+    # The caller's end-user identifier, recorded on the audit row and
+    # forwarded to the provider. It scopes nothing: tenant isolation
+    # and the cache stay keyed by tenant, since the identifier is
+    # caller-supplied and only as trustworthy as the tenant itself.
+    user_id = body.get("user") or None
 
     # 1. Rate limit
     limit_rpm = (tenant_config or {}).get("rate_limit_rpm", 60)
@@ -122,6 +127,7 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
         "max_tokens": max_tokens,
         "tools": tools,
         "tool_choice": tool_choice,
+        "user_id": user_id,
         "prompt_text": _prompt_from_messages(messages),
     }
 
@@ -137,6 +143,7 @@ async def _call_chat_provider(
     tool_choice: Optional[Any] = None,
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
+    user: Optional[str] = None,
 ) -> Any:
     """Call one provider's chat completion (non-streaming or streaming)."""
     if provider == "openai":
@@ -151,6 +158,7 @@ async def _call_chat_provider(
             tool_choice=tool_choice,
             top_p=top_p,
             stop=stop,
+            user=user,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -163,6 +171,7 @@ async def _call_chat_provider(
         tool_choice=tool_choice,
         top_p=top_p,
         stop=stop,
+        user=user,
     )
 
 
@@ -193,6 +202,7 @@ async def _log_provider_failure(
     model: str,
     error_message: str,
     start: float,
+    user_id: Optional[str] = None,
 ) -> None:
     """Audit-log a request that failed at the provider, before any response.
 
@@ -206,7 +216,7 @@ async def _log_provider_failure(
     """
     await _log_request_best_effort(
         tenant_id=tenant_id,
-        user_id=None,
+        user_id=user_id,
         provider=provider,
         model=model,
         prompt_tokens=0,
@@ -239,6 +249,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     max_tokens = ctx["max_tokens"]
     tools = ctx["tools"]
     tool_choice = ctx["tool_choice"]
+    user_id = ctx["user_id"]
     prompt_text = ctx["prompt_text"]
 
     # 7. Semantic cache lookup (non-stream only), scoped to this tenant
@@ -262,7 +273,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     if cached is not None:
         await _log_request_best_effort(
             tenant_id=tenant_id,
-            user_id=None,
+            user_id=user_id,
             provider="cache",
             model=model,
             prompt_tokens=0,
@@ -283,7 +294,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     try:
         resp = await _call_chat_provider(
             provider, model, messages, stream, temperature, max_tokens, tools, tool_choice,
-            top_p=top_p, stop=stop,
+            top_p=top_p, stop=stop, user=user_id,
         )
     except Exception as e:
         error_msg = str(e)
@@ -308,13 +319,14 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                     tool_choice,
                     top_p=top_p,
                     stop=stop,
+                    user=user_id,
                 )
                 error_msg = None
                 provider_name = provider
             except Exception as e2:
                 error_msg = str(e2)
                 await _log_provider_failure(
-                    tenant_id, provider, used_model, error_msg, start
+                    tenant_id, provider, used_model, error_msg, start, user_id
                 )
                 raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
 
@@ -323,7 +335,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         # Previously this fell through and returned (and cached) a fabricated
         # empty response as if it were a success.
         await _log_provider_failure(
-            tenant_id, provider, used_model, error_msg or "", start
+            tenant_id, provider, used_model, error_msg or "", start, user_id
         )
         raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
 
@@ -339,7 +351,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         if not stream:
             await _log_request_best_effort(
                 tenant_id=tenant_id,
-                user_id=None,
+                user_id=user_id,
                 provider=provider_name,
                 model=used_model,
                 prompt_tokens=prompt_tokens,
@@ -364,7 +376,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         if not stream:
             await _log_request_best_effort(
                 tenant_id=tenant_id,
-                user_id=None,
+                user_id=user_id,
                 provider=provider_name,
                 model=used_model,
                 prompt_tokens=prompt_tokens,
@@ -407,6 +419,7 @@ class StreamSession:
     """
 
     tenant_id: str
+    user_id: Optional[str]
     provider: str
     used_model: str
     prompt_text: str
@@ -427,6 +440,7 @@ async def _call_provider_stream(
     tool_choice: Optional[Any] = None,
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
+    user: Optional[str] = None,
 ) -> AsyncIterator[Any]:
     if provider == "openai":
         return await openai_provider.chat_completion(
@@ -440,6 +454,7 @@ async def _call_provider_stream(
             tool_choice=tool_choice,
             top_p=top_p,
             stop=stop,
+            user=user,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -452,6 +467,7 @@ async def _call_provider_stream(
         tool_choice=tool_choice,
         top_p=top_p,
         stop=stop,
+        user=user,
     )
 
 
@@ -487,6 +503,7 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
             ctx["tool_choice"],
             top_p=ctx["top_p"],
             stop=ctx["stop"],
+            user=ctx["user_id"],
         )
         first = await iterator.__anext__()
     except StopAsyncIteration:
@@ -503,7 +520,8 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
             fallback_model = None
         if not fallback_model:
             await _log_provider_failure(
-                ctx["tenant_id"], provider, used_model, error_msg, start
+                ctx["tenant_id"], provider, used_model, error_msg, start,
+                ctx["user_id"],
             )
             raise HTTPException(status_code=502, detail=f"Provider error: {error_msg}")
         used_model = fallback_model
@@ -519,13 +537,15 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
                 ctx["tool_choice"],
                 top_p=ctx["top_p"],
                 stop=ctx["stop"],
+                user=ctx["user_id"],
             )
             first = await iterator.__anext__()
         except StopAsyncIteration:
             first = _EMPTY
         except Exception as e2:
             await _log_provider_failure(
-                ctx["tenant_id"], provider, used_model, str(e2), start
+                ctx["tenant_id"], provider, used_model, str(e2), start,
+                ctx["user_id"],
             )
             raise HTTPException(status_code=502, detail=f"Provider error: {e2}")
 
@@ -534,6 +554,7 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
 
     return StreamSession(
         tenant_id=ctx["tenant_id"],
+        user_id=ctx["user_id"],
         provider=provider,
         used_model=used_model,
         prompt_text=ctx["prompt_text"],
@@ -608,7 +629,7 @@ async def stream_chat_response(session: StreamSession) -> AsyncIterator[str]:
             )
         await _log_request_best_effort(
             tenant_id=session.tenant_id,
-            user_id=None,
+            user_id=session.user_id,
             provider=session.provider,
             model=session.used_model,
             prompt_tokens=prompt_tokens,
