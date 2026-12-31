@@ -166,7 +166,15 @@ async def chat_completion(
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
     user: Optional[str] = None,
+    response_format: Optional[dict[str, Any]] = None,
 ) -> Any:
+    if response_format is not None and response_format.get("type") != "text":
+        # Anthropic has no equivalent control; refuse rather than
+        # silently return free text to a caller parsing JSON. The
+        # schema rejects this earlier, so this guards direct callers.
+        raise ValueError(
+            "response_format is not supported for Anthropic models"
+        )
     client = get_client()
     system, anthropic_messages = _messages_to_anthropic(messages)
     kwargs: dict[str, Any] = {

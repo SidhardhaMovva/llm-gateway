@@ -63,7 +63,8 @@ like a provider outage.
    front of the caller's system messages, so one tenant's instructions
    can never leak into another tenant's request.
 7. **Semantic cache lookup** (non-streaming only, and only for requests
-   with no explicit `temperature`, `top_p`, or `stop`). The prompt is embedded
+   with no explicit `temperature`, `top_p`, or `stop` and no JSON
+   `response_format`). The prompt is embedded
    with `text-embedding-3-small` and compared by cosine similarity
    against stored prompts for the same tenant and the same model; a
    match at 0.95 or above returns the stored response without calling
@@ -155,6 +156,18 @@ zero tokens, the same convention as a cache hit.
   would hand it to a later default caller. The cost is hit rate on
   tuned requests; the alternative is silently not honouring the
   controls, which is how they behaved before they were wired through.
+- *Structured output is forwarded, never faked.* `response_format`
+  (`json_object`, or `json_schema` with a name and schema) reaches
+  OpenAI on the regular, fallback, and streaming paths, and such
+  requests skip the semantic cache in both directions: a stored
+  plain-text answer is not the JSON the caller asked for, and storing
+  the JSON would hand it to a later caller who asked for text. `text`
+  is the provider default and normalizes to unset. Anthropic has no
+  equivalent control, so a JSON format on a `claude-*` model is
+  rejected with 422 at the boundary instead of being approximated
+  with a prompt instruction that promises a structure nothing
+  enforces. The fallback map never crosses providers, so a format
+  accepted for the requested model stays valid for its fallback.
 - *Fixed-window rate limiting, not sliding window.* Simpler to explain
   and to test; the known weakness is a burst straddling a window
   boundary. The window key's TTL doubles as the `Retry-After` value on
@@ -334,6 +347,7 @@ llm-gateway/
 │   ├── test_providers.py      # provider conversion, cost estimates, client setup
 │   ├── test_proxy.py          # proxy flow with providers/DB mocked
 │   ├── test_rate_limiter.py
+│   ├── test_response_format.py  # response_format: validation, forwarding, cache bypass, Anthropic rejection
 │   ├── test_sampling_params.py  # top_p/stop forwarding, validation, cache bypass
 │   ├── test_schemas.py        # request validation at the API boundary, 422 before the handler
 │   ├── test_spend_cap.py    # daily spend cap: unit, DB read, pre-flight 402
@@ -411,7 +425,10 @@ cache.
 
 ## Tests
 
-303 pytest tests covering the end-user identifier (`user` validation
+323 pytest tests covering structured output (`response_format`
+validation, forwarding to OpenAI on the regular and streaming paths,
+the cache bypass for JSON formats, and rejection on Anthropic models),
+the end-user identifier (`user` validation
 and normalization, forwarding to both providers, and the audit row on
 the success, cache-hit, failure, and streaming paths), sampling controls (`top_p`/`stop` validation
 and normalization, forwarding to both providers, and the cache bypass

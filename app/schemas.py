@@ -62,6 +62,11 @@ class ChatRequest(BaseModel):
     max_tokens: Optional[int] = Field(default=None, gt=0)
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[str | dict[str, Any]] = None
+    # Structured-output control. It used to be dropped at this
+    # boundary, so a caller asking for a JSON object or a JSON schema
+    # silently got free text back and failed parsing it downstream,
+    # with no signal the gateway had ignored the request.
+    response_format: Optional[dict[str, Any]] = None
     # OpenAI's end-user identifier. It used to be dropped at this
     # boundary, so the audit log's user_id column was always NULL and
     # a tenant could not tell which of its own users drove usage.
@@ -94,6 +99,51 @@ class ChatRequest(BaseModel):
                 raise ValueError("stop accepts at most 4 sequences")
             elif any(not sequence for sequence in self.stop):
                 raise ValueError("stop sequences must not be empty")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_response_format(self) -> "ChatRequest":
+        # Only the shapes the gateway can actually honour. "text" is
+        # the provider default, so it normalizes to None: one shape
+        # for unset, and such a request stays cacheable. A JSON format
+        # on an Anthropic model is rejected here rather than faked
+        # with a prompt instruction, which would promise a structure
+        # nothing enforces; the fallback map never crosses providers,
+        # so a format accepted for the requested model is still valid
+        # for its fallback.
+        fmt = self.response_format
+        if fmt is None:
+            return self
+        fmt_type = fmt.get("type")
+        if fmt_type not in ("text", "json_object", "json_schema"):
+            raise ValueError(
+                "response_format type must be 'text', 'json_object', "
+                "or 'json_schema'"
+            )
+        if fmt_type == "json_schema":
+            if set(fmt) - {"type", "json_schema"}:
+                raise ValueError("response_format has unknown fields")
+            spec = fmt.get("json_schema")
+            if not isinstance(spec, dict):
+                raise ValueError("response_format json_schema must be an object")
+            if set(spec) - {"name", "description", "schema", "strict"}:
+                raise ValueError("response_format json_schema has unknown fields")
+            name = spec.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("response_format json_schema needs a name")
+            if not isinstance(spec.get("schema"), dict):
+                raise ValueError("response_format json_schema needs a schema object")
+            if "strict" in spec and not isinstance(spec["strict"], bool):
+                raise ValueError("response_format json_schema strict must be a boolean")
+        elif set(fmt) - {"type"}:
+            raise ValueError("response_format has unknown fields")
+        if fmt_type == "text":
+            self.response_format = None
+        elif self.model.startswith("claude-"):
+            raise ValueError(
+                f"response_format '{fmt_type}' is not supported for "
+                "Anthropic models"
+            )
         return self
 
     @model_validator(mode="after")

@@ -62,6 +62,7 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     # and the cache stay keyed by tenant, since the identifier is
     # caller-supplied and only as trustworthy as the tenant itself.
     user_id = body.get("user") or None
+    response_format = body.get("response_format")
 
     # 1. Rate limit
     limit_rpm = (tenant_config or {}).get("rate_limit_rpm", 60)
@@ -128,6 +129,7 @@ async def _preflight(request: Request, body: dict[str, Any]) -> dict[str, Any]:
         "tools": tools,
         "tool_choice": tool_choice,
         "user_id": user_id,
+        "response_format": response_format,
         "prompt_text": _prompt_from_messages(messages),
     }
 
@@ -144,6 +146,7 @@ async def _call_chat_provider(
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
     user: Optional[str] = None,
+    response_format: Optional[dict[str, Any]] = None,
 ) -> Any:
     """Call one provider's chat completion (non-streaming or streaming)."""
     if provider == "openai":
@@ -159,6 +162,7 @@ async def _call_chat_provider(
             top_p=top_p,
             stop=stop,
             user=user,
+            response_format=response_format,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -172,6 +176,7 @@ async def _call_chat_provider(
         top_p=top_p,
         stop=stop,
         user=user,
+        response_format=response_format,
     )
 
 
@@ -250,6 +255,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     tools = ctx["tools"]
     tool_choice = ctx["tool_choice"]
     user_id = ctx["user_id"]
+    response_format = ctx["response_format"]
     prompt_text = ctx["prompt_text"]
 
     # 7. Semantic cache lookup (non-stream only), scoped to this tenant
@@ -264,7 +270,17 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
     # so serving it would ignore the caller's temperature/top_p and
     # could return text past a stop sequence; storing this answer would
     # hand a stopped or re-sampled response to a default caller.
-    cacheable = not tools and temperature is None and top_p is None and not stop
+    # A JSON response format also skips the cache: a stored plain-text
+    # answer is not the JSON object (or schema-shaped object) the
+    # caller asked for, and storing this answer would hand JSON to a
+    # later caller who asked for text.
+    cacheable = (
+        not tools
+        and temperature is None
+        and top_p is None
+        and not stop
+        and response_format is None
+    )
     cached = None
     if cacheable:
         cached = await semantic_cache.get_cached_response(
@@ -295,6 +311,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
         resp = await _call_chat_provider(
             provider, model, messages, stream, temperature, max_tokens, tools, tool_choice,
             top_p=top_p, stop=stop, user=user_id,
+            response_format=response_format,
         )
     except Exception as e:
         error_msg = str(e)
@@ -320,6 +337,7 @@ async def proxy_chat(request: Request, body: dict[str, Any]) -> dict[str, Any] |
                     top_p=top_p,
                     stop=stop,
                     user=user_id,
+                    response_format=response_format,
                 )
                 error_msg = None
                 provider_name = provider
@@ -441,6 +459,7 @@ async def _call_provider_stream(
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
     user: Optional[str] = None,
+    response_format: Optional[dict[str, Any]] = None,
 ) -> AsyncIterator[Any]:
     if provider == "openai":
         return await openai_provider.chat_completion(
@@ -455,6 +474,7 @@ async def _call_provider_stream(
             top_p=top_p,
             stop=stop,
             user=user,
+            response_format=response_format,
         )
     return await anthropic_provider.chat_completion(
         model=model,
@@ -468,6 +488,7 @@ async def _call_provider_stream(
         top_p=top_p,
         stop=stop,
         user=user,
+        response_format=response_format,
     )
 
 
@@ -504,6 +525,7 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
             top_p=ctx["top_p"],
             stop=ctx["stop"],
             user=ctx["user_id"],
+            response_format=ctx["response_format"],
         )
         first = await iterator.__anext__()
     except StopAsyncIteration:
@@ -538,6 +560,7 @@ async def open_chat_stream(request: Request, body: dict[str, Any]) -> StreamSess
                 top_p=ctx["top_p"],
                 stop=ctx["stop"],
                 user=ctx["user_id"],
+                response_format=ctx["response_format"],
             )
             first = await iterator.__anext__()
         except StopAsyncIteration:
